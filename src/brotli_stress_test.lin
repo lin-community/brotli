@@ -1,0 +1,134 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+fun StressMixedData(n: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	let json = b"{\"id\":12345,\"name\":\"lin-brotli\",\"tags\":[\"pure\",\"rfc7932\"],\"desc\":\"The quick brown fox jumps over the lazy dog.\"}\n"
+	let html = b"<!DOCTYPE html><html><body><h1>Hello Lin</h1><p>The time of the world is now.</p></body></html>\n"
+	var i: I64 = 0
+	for i < n {
+		let m = i % 4
+		if m == 0 {
+			out.Push(json[i / 4 % json.Len()])
+		} else if m == 1 {
+			out.Push(html[i / 4 % html.Len()])
+		} else if m == 2 {
+			out.Push((32 + i * 7 % 95) as U8)
+		} else {
+			out.Push((i * 131 + 17) as U8)
+		}
+		i += 1
+	}
+	out
+}
+
+fun StressPseudoText(n: I64, seed: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	let alphabet = b"abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:;-\n"
+	var state: U64 = 0x2545F4914F6CDD1Du64 + seed as U64
+	var i: I64 = 0
+	for i < n {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let v = (state >> 33u64) as I64
+		out.Push(alphabet[v % alphabet.Len()])
+		i += 1
+	}
+	out
+}
+
+fun StressRunQuality(t: ^testing.Test, raw: List[U8], q: I64) {
+	let opts = CompressOptions{ quality: q; lgwin: 22 }
+	match CompressWithOptions(raw.AsSlice(), opts) {
+		.Ok(comp) => {
+			match Decompress(comp.AsSlice()) {
+				.Ok(out) => {
+					t.Equal(out.Len(), raw.Len(), "q" + q.ToString() + " 1MiB length")
+					var ok = true
+					var i: I64 = 0
+					for i < raw.Len() {
+						if out[i] != raw[i] {
+							ok = false
+							break
+						}
+						i += 1
+					}
+					t.Assert(ok, "q" + q.ToString() + " 1MiB exact bytes")
+				}
+				.Err(e) => t.Fail("q" + q.ToString() + " decode failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("q" + q.ToString() + " compress failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestLargePayload1MiBQ0Q1(t: ^testing.Test) {
+	let raw = StressMixedData(1_048_576)
+	StressRunQuality(t, raw, 0)
+	StressRunQuality(t, raw, 1)
+}
+
+@Test
+fun TestLargePayload1MiBQ4Q6(t: ^testing.Test) {
+	let raw = StressMixedData(1_048_576)
+	StressRunQuality(t, raw, 6)
+	StressRunQuality(t, raw, 4)
+}
+
+@Test
+fun TestDecompressionScalingLaw64KVs640K(t: ^testing.Test) {
+	let rawSmall = StressPseudoText(65536, 1)
+	let rawBig = StressPseudoText(655360, 2)
+	let opts = CompressOptions{ quality: 1; lgwin: 22 }
+	let compSmall = match CompressWithOptions(rawSmall.AsSlice(), opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("small compress failed: " + e.ToString())
+			return
+		}
+	}
+	let compBig = match CompressWithOptions(rawBig.AsSlice(), opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("big compress failed: " + e.ToString())
+			return
+		}
+	}
+	// Warm up and verify correctness once.
+	match Decompress(compSmall.AsSlice()) {
+		.Ok(out) => t.Assert(BytesListsMatch(out, rawSmall), "64KiB scaling output exact")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match Decompress(compBig.AsSlice()) {
+		.Ok(out) => t.Assert(BytesListsMatch(out, rawBig), "640KiB scaling output exact")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	var smallBest: I64 = -1
+	var bigBest: I64 = -1
+	var rep: I64 = 0
+	for rep < 3 {
+		let t0 = time.NowNanos()
+		match DecompressWithLimit(compSmall.AsSlice(), 1_048_576) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail(e.ToString())
+		}
+		let d0 = time.NowNanos() - t0
+		let t1 = time.NowNanos()
+		match DecompressWithLimit(compBig.AsSlice(), 1_048_576) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail(e.ToString())
+		}
+		let d1 = time.NowNanos() - t1
+		if smallBest < 0 || d0 < smallBest {
+			smallBest = d0
+		}
+		if bigBest < 0 || d1 < bigBest {
+			bigBest = d1
+		}
+		rep += 1
+	}
+	t.Assert(smallBest > 0, "small decode time measured")
+	t.Assert(bigBest <= smallBest * 20, "t(10N)/t(N) <= 20 (small=" + smallBest.ToString() + "ns big=" + bigBest.ToString() + "ns)")
+}

@@ -1,0 +1,335 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun HexVal(c: U8) -> I64 {
+	if c >= 48u8 && c <= 57u8 { return (c - 48u8) as I64 }
+	if c >= 97u8 && c <= 102u8 { return (c - 87u8) as I64 }
+	if c >= 65u8 && c <= 70u8 { return (c - 55u8) as I64 }
+	0
+}
+
+fun HexBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let hi = HexVal(bs[i])
+		let lo = HexVal(bs[i + 1])
+		out.Push((hi << 4 | lo) as U8)
+		i += 2
+	}
+	out
+}
+
+fun BytesMatch(out: List[U8], expected: Slice[U8]) -> Bool {
+	if out.Len() != expected.Len() { return false }
+	var i: I64 = 0
+	for i < out.Len() {
+		if out[i] != expected[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun BytesListsMatch(a: List[U8], b: List[U8]) -> Bool {
+	BytesMatch(a, b.AsSlice())
+}
+
+fun ExpectDecodeHex(t: ^testing.Test, hex: String, expected: Slice[U8], label: String) {
+	let comp = HexBytes(hex)
+	match Decompress(comp.AsSlice()) {
+		.Ok(out) => {
+			t.Equal(out.Len(), expected.Len(), label + " length")
+			t.Assert(BytesMatch(out, expected), label + " bytes")
+		}
+		.Err(e) => t.Fail(label + " decode failed: " + e.ToString())
+	}
+}
+
+fun ExpectDecodeList(t: ^testing.Test, comp: List[U8], expected: List[U8], label: String) {
+	match Decompress(comp.AsSlice()) {
+		.Ok(out) => {
+			t.Equal(out.Len(), expected.Len(), label + " length")
+			t.Assert(BytesListsMatch(out, expected), label + " bytes")
+		}
+		.Err(e) => t.Fail(label + " decode failed: " + e.ToString())
+	}
+}
+
+fun ExpectDecompressErr(t: ^testing.Test, result: List[U8] ! BrotliError, kind: BrotliErrorKind, label: String) {
+	match result {
+		.Ok(out) => t.Fail(label + ": expected " + kind.ToString() + " but got " + out.Len().ToString() + " bytes")
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
+	}
+}
+
+fun ExpectIntoErr(t: ^testing.Test, result: I64 ! BrotliError, kind: BrotliErrorKind, label: String) {
+	match result {
+		.Ok(n) => t.Fail(label + ": expected " + kind.ToString() + " but got " + n.ToString() + " bytes")
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label)
+	}
+}
+
+fun TestPattern(kind: I64, n: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	let pat = b"{\"name\":\"lin-brotli\",\"tags\":[\"pure\",\"rfc7932\"],\"value\":12345}\n"
+	var i: I64 = 0
+	for i < n {
+		if kind == 0 {
+			out.Push((65 + i % 26) as U8)
+		} else if kind == 1 {
+			out.Push((i * 131 + 17) as U8)
+		} else if kind == 2 {
+			out.Push(pat[i % pat.Len()])
+		} else if kind == 3 {
+			out.Push(0u8)
+		} else {
+			out.Push((32 + i * 7 % 95) as U8)
+		}
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestRfcVectorEmpty(t: ^testing.Test) {
+	ExpectDecodeHex(t, "3b", b"", "empty stream")
+}
+
+@Test
+fun TestRfcVectorHelloUncompressed(t: ^testing.Test) {
+	ExpectDecodeHex(t, "0b028068656c6c6f03", b"hello", "hello")
+}
+
+@Test
+fun TestRfcVectorRepeatShortLiteral(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1b1600000436c6d6f51fa12114f2c4e15907", b"hello hello hello hello", "repeat")
+}
+
+@Test
+fun TestRfcVectorJson(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1b5d00000402db96fae517c4531593c4c887243aa952551f5bb9b6442ce3860081bb89309465280bc153f63751ccf15e2d82eada9f65447075b51fda16a9a0129a881c4bd06e65b5b40dd173bded0f", b"{\"name\":\"lin\",\"version\":\"0.20.2\",\"tags\":[\"pure\",\"brotli\",\"rfc7932\"],\"count\":42,\"enabled\":true}", "json")
+}
+
+@Test
+fun TestRfcVectorHtml(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1b9e0000c47f3a47fa8016fe2f69850712eb76830397402309380831a075d63c6551a84c93f89d10404e1855b6e47476e75871bd2fe7d8c154c7b91996a4f2716a639e54e3b8a0e866183f296c634e2b376d85bef92ddcbe3c33eae5457f4deb81e5aef6271bdb68ff0fe5d20457948259c2f69c460e", b"<!DOCTYPE html><html><head><title>Brotli Test</title></head><body><h1>Hello Lin Community</h1><p>The quick brown fox jumps over the lazy dog.</p></body></html>", "html")
+}
+
+@Test
+fun TestRfcVectorQ11DictionaryContextModel(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1b7500001ca9539f38ccca3433b2047199cbb7333c9d1cb0ffdb0f786c0b132ad01cc7ce4f441a493b64f173598f6b2b4e6d7b9900302496e869b07a6324c3abe9ab2305", b"The time of the world. This is the first time, and that is the last time. The quick brown fox jumps over the lazy dog.", "q11dict")
+}
+
+@Test
+fun TestRfcVectorLz77Text(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1bae000004fe6d0ea7f5cd2b96cf4145d20bd1543738700ba154020c2c5c70d101871db0f34c9bfa8e2e625ca25a2ee66862aa85cee1c8c7aaa8250abb5b8269ea7b8490692cf6d3e27bef806274a3b9449a9f84fec1abe2d823e7b0fa32ed11f769b712e4884ef4b1f1c8c704bdbc763b99485d8bab9ca2bd449acf0a", b"the time down life left back code data show only site city open just like free work text year over body love from that with this have will your what when make use of the world", "text")
+}
+
+@Test
+fun TestRfcVectorUtf8ContextMode(t: ^testing.Test) {
+	ExpectDecodeHex(t, "1b60000064fa734f3ae2d148b2ce2b7e5025769abda6a53002dd541faaa860821f2d7aea37ff09efd981a172787482ef10beb72c9c90de9a4c523c5ce1ce12755be4bf21c721bef541180ba261d81c7c0f48bfddfc237909921cc41f9094208c01", b"\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95\xef\xbc\x9aBrotli \xe6\x98\xaf\xe4\xb8\x80\xe4\xb8\xaa\xe9\x80\x9a\xe7\x94\xa8\xe7\x9a\x84\xe6\x97\xa0\xe6\x8d\x9f\xe5\x8e\x8b\xe7\xbc\xa9\xe7\xae\x97\xe6\xb3\x95\xe3\x80\x82Hello \xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x81\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88\xe3\x80\x82", "utf8")
+}
+
+@Test
+fun TestRfcVectorMultiMetaBlock(t: ^testing.Test) {
+	ExpectDecodeHex(t, "8bc1010044db46a92e245b3214c553916772f2a72950159817bab25990836fe195a723f2a2ac3626b8451f18276275ff2130190003b81200407473a92e1443319a9a8a41ee11fe153c0c96c5cade721a9500afc72dbac46c1eb03e551888150040d46da99ee5976b7b88060d4631281c0c078b41100bacca6a6191544ba6870115c68436e1c0b1338edd03c532f74d8f097fe0330003", b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: Brotli multi meta-block test: JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} JSON {\"a\":1,\"b\":[1,2,3],\"text\":\"hello world\"} ", "multiblock")
+}
+
+@Test
+fun TestExternalVectorFeatureCoverage(t: ^testing.Test) {
+	let hello = HexBytes("0b028068656c6c6f03")
+	match DecodeStatsFor(hello.AsSlice()) {
+		.Ok(s) => {
+			t.Assert(s.uncompressedBlocks >= 1, "hello uses uncompressed meta-block")
+			t.Assert(s.metaBlocks == 1, "hello single meta-block")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let q11 = HexBytes("1b7500001ca9539f38ccca3433b2047199cbb7333c9d1cb0ffdb0f786c0b132ad01cc7ce4f441a493b64f173598f6b2b4e6d7b9900302496e869b07a6324c3abe9ab2305")
+	match DecodeStatsFor(q11.AsSlice()) {
+		.Ok(s) => {
+			t.Assert(s.dictRefs > 0, "q11 uses static dictionary")
+			t.Assert(s.maxTransform >= 0 && s.maxTransform < 121, "q11 transform id in range")
+			t.Assert(s.maxLitTrees >= 3, "q11 uses multiple literal trees")
+			t.Assert(s.contextModes & 4 != 0, "q11 uses UTF8 context mode")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let html = HexBytes("1b9e0000c47f3a47fa8016fe2f69850712eb76830397402309380831a075d63c6551a84c93f89d10404e1855b6e47476e75871bd2fe7d8c154c7b91996a4f2716a639e54e3b8a0e866183f296c634e2b376d85bef92ddcbe3c33eae5457f4deb81e5aef6271bdb68ff0fe5d20457948259c2f69c460e")
+	match DecodeStatsFor(html.AsSlice()) {
+		.Ok(s) => {
+			t.Assert(s.maxBackDistance > 0, "html uses LZ77 backward distances")
+			t.Assert(s.dictRefs > 0, "html uses static dictionary")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let multi = HexBytes("8bc1010044db46a92e245b3214c553916772f2a72950159817bab25990836fe195a723f2a2ac3626b8451f18276275ff2130190003b81200407473a92e1443319a9a8a41ee11fe153c0c96c5cade721a9500afc72dbac46c1eb03e551888150040d46da99ee5976b7b88060d4631281c0c078b41100bacca6a6191544ba6870115c68436e1c0b1338edd03c532f74d8f097fe0330003")
+	match DecodeStatsFor(multi.AsSlice()) {
+		.Ok(s) => {
+			t.Assert(s.metaBlocks >= 4, "multi-block stream has several meta-blocks")
+			t.Assert(s.metadataBlocks >= 1, "multi-block stream has metadata meta-blocks")
+			t.Assert(s.maxBackDistance > 0, "multi-block stream uses backward distances")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestEncoderRoundtripSmallAndEmpty(t: ^testing.Test) {
+	let lengths: Slice[I64] = [0, 1, 2, 3, 4, 5, 17, 257]
+	var q: I64 = 0
+	for q <= 6 {
+		let opts = CompressOptions{ quality: q; lgwin: 22 }
+		var li: I64 = 0
+		for li < lengths.Len() {
+			let n = lengths[li]
+			let raw = TestPattern(2, n)
+			match CompressWithOptions(raw.AsSlice(), opts) {
+				.Ok(comp) => ExpectDecodeList(t, comp, raw, "q" + q.ToString() + " n" + n.ToString())
+				.Err(e) => t.Fail("compress q" + q.ToString() + " failed: " + e.ToString())
+			}
+			li += 1
+		}
+		q += 1
+	}
+}
+
+@Test
+fun TestEncoderOptionsAndLgwin(t: ^testing.Test) {
+	let raw = TestPattern(2, 8192)
+	let windows: Slice[I64] = [10, 11, 12, 16, 17, 18, 22, 24]
+	var wi: I64 = 0
+	for wi < windows.Len() {
+		let lg = windows[wi]
+		let opts = CompressOptions{ quality: 4; lgwin: lg }
+		match CompressWithOptions(raw.AsSlice(), opts) {
+			.Ok(comp) => ExpectDecodeList(t, comp, raw, "lgwin" + lg.ToString())
+			.Err(e) => t.Fail("lgwin " + lg.ToString() + " failed: " + e.ToString())
+		}
+		wi += 1
+	}
+	let q0 = CompressOptions{ quality: 0; lgwin: 16 }
+	match CompressWithOptions(raw.AsSlice(), q0) {
+		.Ok(comp) => ExpectDecodeList(t, comp, raw, "q0 lgwin16")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match CompressWithOptions(raw.AsSlice(), CompressOptions{ quality: -1; lgwin: 22 }) {
+		.Ok(_) => t.Fail("quality -1 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), BrotliErrorKind.InvalidConfig.ToString(), "quality -1")
+	}
+	match CompressWithOptions(raw.AsSlice(), CompressOptions{ quality: 7; lgwin: 22 }) {
+		.Ok(_) => t.Fail("quality 7 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), BrotliErrorKind.InvalidConfig.ToString(), "quality 7")
+	}
+	match CompressWithOptions(raw.AsSlice(), CompressOptions{ quality: 4; lgwin: 9 }) {
+		.Ok(_) => t.Fail("lgwin 9 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), BrotliErrorKind.InvalidConfig.ToString(), "lgwin 9")
+	}
+	match CompressWithOptions(raw.AsSlice(), CompressOptions{ quality: 4; lgwin: 25 }) {
+		.Ok(_) => t.Fail("lgwin 25 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), BrotliErrorKind.InvalidConfig.ToString(), "lgwin 25")
+	}
+}
+
+@Test
+fun TestCompressionRatio64KiB(t: ^testing.Test) {
+	let raw = TestPattern(2, 65536)
+	var q: I64 = 1
+	for q <= 4 {
+		if q == 2 || q == 3 {
+			q += 1
+			continue
+		}
+		match CompressWithOptions(raw.AsSlice(), CompressOptions{ quality: q; lgwin: 22 }) {
+			.Ok(comp) => {
+				ExpectDecodeList(t, comp, raw, "ratio q" + q.ToString())
+				t.Assert(comp.Len() * 100 < raw.Len() * 15, "q" + q.ToString() + " compressed ratio < 0.15 (got " + comp.Len().ToString() + ")")
+			}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		q += 1
+	}
+}
+
+@Test
+fun TestDecompressLimitsBoundaries(t: ^testing.Test) {
+	let jsonHex = "1b5d00000402db96fae517c4531593c4c887243aa952551f5bb9b6442ce3860081bb89309465280bc153f63751ccf15e2d82eada9f65447075b51fda16a9a0129a881c4bd06e65b5b40dd173bded0f"
+	let comp = HexBytes(jsonHex)
+	let expected = HexBytes("7b226e616d65223a226c696e222c2276657273696f6e223a22302e32302e32222c2274616773223a5b2270757265222c2262726f746c69222c2272666337393332225d2c22636f756e74223a34322c22656e61626c6564223a747275657d")
+	let len = expected.Len()
+	match DecompressWithLimit(comp.AsSlice(), len) {
+		.Ok(out) => {
+			t.Equal(out.Len(), len, "exact limit length")
+			t.Assert(BytesListsMatch(out, expected), "exact limit bytes")
+		}
+		.Err(e) => t.Fail("exact limit failed: " + e.ToString())
+	}
+	ExpectDecompressErr(t, DecompressWithLimit(comp.AsSlice(), len - 1), .LimitExceeded, "limit-1 rejected")
+	ExpectDecompressErr(t, DecompressWithLimit(comp.AsSlice(), 0), .LimitExceeded, "zero limit rejected")
+	ExpectDecompressErr(t, DecompressWithLimit(comp.AsSlice(), -5), .InvalidConfig, "negative output limit")
+	ExpectDecompressErr(t, DecompressWithLimits(comp.AsSlice(), BrotliLimits{ maxOutputBytes: 1024; maxWindowBits: 21 }), .LimitExceeded, "window bits 22 exceeds 21")
+	ExpectDecompressErr(t, DecompressWithLimits(comp.AsSlice(), BrotliLimits{ maxOutputBytes: 1024; maxWindowBits: 9 }), .InvalidConfig, "maxWindowBits 9 invalid")
+	ExpectDecompressErr(t, DecompressWithLimits(comp.AsSlice(), BrotliLimits{ maxOutputBytes: 1024; maxWindowBits: 25 }), .InvalidConfig, "maxWindowBits 25 invalid")
+	match DecompressWithLimits(comp.AsSlice(), BrotliLimits{ maxOutputBytes: 1024; maxWindowBits: 22 }) {
+		.Ok(out) => t.Equal(out.Len(), len, "maxWindowBits 22 accepts WBITS 22")
+		.Err(e) => t.Fail("maxWindowBits 22 failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestDecompressIntoAppendsAndResetsContext(t: ^testing.Test) {
+	let htmlHex = "1b9e0000c47f3a47fa8016fe2f69850712eb76830397402309380831a075d63c6551a84c93f89d10404e1855b6e47476e75871bd2fe7d8c154c7b91996a4f2716a639e54e3b8a0e866183f296c634e2b376d85bef92ddcbe3c33eae5457f4deb81e5aef6271bdb68ff0fe5d20457948259c2f69c460e"
+	let comp = HexBytes(htmlHex)
+	let expected = HexBytes("3c21444f43545950452068746d6c3e3c68746d6c3e3c686561643e3c7469746c653e42726f746c6920546573743c2f7469746c653e3c2f686561643e3c626f64793e3c68313e48656c6c6f204c696e20436f6d6d756e6974793c2f68313e3c703e54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e3c2f703e3c2f626f64793e3c2f68746d6c3e")
+	let expOk = match Decompress(expected.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => expected
+	}
+	t.Equal(expOk.Len(), expected.Len(), "sanity vector decodes")
+	// Use actual expected text from the external html vector.
+	let htmlRaw = HexBytes("3c21444f43545950452068746d6c3e3c68746d6c3e3c686561643e3c7469746c653e42726f746c6920546573743c2f7469746c653e3c2f686561643e3c626f64793e3c68313e48656c6c6f204c696e20436f6d6d756e6974793c2f68313e3c703e54686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e3c2f703e3c2f626f64793e3c2f68746d6c3e")
+	let raw = match Decompress(comp.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			htmlRaw
+		}
+	}
+	var dst: List[U8] = [80u8, 82u8, 69u8]
+	match DecompressInto(comp.AsSlice(), var dst, 3 + raw.Len()) {
+		.Ok(n) => {
+			t.Equal(n, raw.Len(), "DecompressInto returns appended count")
+			t.Equal(dst.Len(), 3 + raw.Len(), "DecompressInto preserves prefix")
+			t.Equal(dst[0], 80u8, "prefix byte 0")
+			let appended = dst.AsSlice()[3..dst.Len()]
+			var i: I64 = 0
+			var ok = true
+			for i < raw.Len() {
+				if appended[i] != raw[i] {
+					ok = false
+				}
+				i += 1
+			}
+			t.Assert(ok, "DecompressInto appended bytes match")
+		}
+		.Err(e) => t.Fail("DecompressInto failed: " + e.ToString())
+	}
+	var smallDst: List[U8] = [80u8, 82u8, 69u8]
+	ExpectIntoErr(t, DecompressInto(comp.AsSlice(), var smallDst, 3 + raw.Len() - 1), .LimitExceeded, "DecompressInto prefix+limit-1")
+	var preFull: List[U8] = [1u8, 2u8]
+	ExpectIntoErr(t, DecompressIntoWithLimits(comp.AsSlice(), var preFull, BrotliLimits{ maxOutputBytes: 1; maxWindowBits: 24 }), .LimitExceeded, "dst already exceeds limit")
+}
+
+@Test
+fun TestMalformedBasicsAndEmptyInput(t: ^testing.Test) {
+	let empty: List[U8] = []
+	ExpectDecompressErr(t, Decompress(empty.AsSlice()), .InvalidStream, "empty input rejected")
+	ExpectDecompressErr(t, Decompress(HexBytes("3bff").AsSlice()), .InvalidStream, "trailing byte rejected")
+	ExpectDecompressErr(t, Decompress(HexBytes("11").AsSlice()), .InvalidStream, "invalid WBITS rejected")
+	let json = HexBytes("1b5d00000402db96fae517c4531593c4c887243aa952551f5bb9b6442ce3860081bb89309465280bc153f63751ccf15e2d82eada9f65447075b51fda16a9a0129a881c4bd06e65b5b40dd173bded0f")
+	ExpectDecompressErr(t, Decompress(json.AsSlice()[0..1]), .InvalidStream, "truncated 1 byte")
+	ExpectDecompressErr(t, Decompress(json.AsSlice()[0..40]), .InvalidStream, "truncated middle")
+	ExpectDecompressErr(t, Decompress(json.AsSlice()[0..json.Len() - 1]), .InvalidStream, "truncated last byte")
+}

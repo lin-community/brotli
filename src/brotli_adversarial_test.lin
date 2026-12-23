@@ -1,0 +1,184 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+fun CraftHeaderPrefix(var bw: BitWriter, mlen: I64) {
+	WriteWindowBits(var bw, 16)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(mlen - 1, 16)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 4)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+}
+
+fun CraftOversubscribedTree() -> List[U8] {
+	let out: List[U8] = []
+	var bw = BitWriter.New(out)
+	CraftHeaderPrefix(var bw, 1)
+	bw.WriteBits(0, 2)
+	WriteCodeLengthCodeLen(var bw, 1)
+	WriteCodeLengthCodeLen(var bw, 3)
+	WriteCodeLengthCodeLen(var bw, 3)
+	WriteCodeLengthCodeLen(var bw, 3)
+	WriteCodeLengthCodeLen(var bw, 2)
+	bw.Finish()
+}
+
+fun CraftDuplicateSimpleTree() -> List[U8] {
+	let out: List[U8] = []
+	var bw = BitWriter.New(out)
+	CraftHeaderPrefix(var bw, 1)
+	bw.WriteBits(1, 2)
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 8)
+	bw.WriteBits(0, 8)
+	bw.Finish()
+}
+
+fun CraftDictionaryLengthError() -> List[U8] {
+	let out: List[U8] = []
+	var bw = BitWriter.New(out)
+	CraftHeaderPrefix(var bw, 2)
+	// literal tree: simple single symbol 0
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 8)
+	// iac tree: simple single symbol 0 (implicit zero distance, insert 0, copy 2)
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 10)
+	// distance tree: simple single symbol 0
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 6)
+	bw.Finish()
+}
+
+fun CraftDictionaryTransformError() -> List[U8] {
+	let out: List[U8] = []
+	var bw = BitWriter.New(out)
+	CraftHeaderPrefix(var bw, 4)
+	// literal tree: simple single symbol 0
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 8)
+	// iac tree: simple single symbol 130 (insert 0, copy code 2 -> length 4, explicit distance)
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(130, 10)
+	// distance encoding for word_id = 121 * 1024 (transform 121, length 4) => distance 123905
+	let dr = EncodeDistance(123905)
+	bw.WriteBits(1, 2)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(dr.code, 6)
+	bw.WriteBits(dr.extra, dr.bits)
+	bw.Finish()
+}
+
+@Test
+fun TestCraftedBadHuffmanTrees(t: ^testing.Test) {
+	let oversub = CraftOversubscribedTree()
+	ExpectDecompressErr(t, Decompress(oversub.AsSlice()), .CorruptHuffman, "oversubscribed code-length code")
+	let dup = CraftDuplicateSimpleTree()
+	ExpectDecompressErr(t, Decompress(dup.AsSlice()), .CorruptHuffman, "duplicate simple symbol")
+}
+
+@Test
+fun TestCraftedDictionaryErrors(t: ^testing.Test) {
+	let badLen = CraftDictionaryLengthError()
+	ExpectDecompressErr(t, Decompress(badLen.AsSlice()), .DictOutOfRange, "dictionary length 2 rejected")
+	let badTr = CraftDictionaryTransformError()
+	ExpectDecompressErr(t, Decompress(badTr.AsSlice()), .DictOutOfRange, "dictionary transform 121 rejected")
+}
+
+@Test
+fun TestTruncationEveryByteRejected(t: ^testing.Test) {
+	let comp = HexBytes("1b5d00000402db96fae517c4531593c4c887243aa952551f5bb9b6442ce3860081bb89309465280bc153f63751ccf15e2d82eada9f65447075b51fda16a9a0129a881c4bd06e65b5b40dd173bded0f")
+	var cut: I64 = 0
+	for cut < comp.Len() {
+		let prefix = comp.AsSlice()[0..cut]
+		match DecompressWithLimit(prefix, 4096) {
+			.Ok(_) => {
+				t.Fail("truncated prefix length " + cut.ToString() + " decoded unexpectedly")
+				return
+			}
+			.Err(_) => .()
+		}
+		cut += 1
+	}
+	t.Assert(true, "all truncated prefixes rejected")
+}
+
+@Test
+fun TestDecompressBomb100MiBLimit(t: ^testing.Test) {
+	let bomb = HexBytes("cfffff7f002482e2b14072effff9ffff0f8004401c1680eefd3fffffff01900088c302d0bdffe7ffff3f001200715800baf7fffcffff074002200e0b40f7fe9fffffff004800c46101e8deffe7ffff0f000980382c00ddfb1f")
+	let t0 = time.NowNanos()
+	ExpectDecompressErr(t, DecompressWithLimit(bomb.AsSlice(), 65536), .LimitExceeded, "100 MiB bomb stopped at 64 KiB limit")
+	let elapsed = time.NowNanos() - t0
+	t.Assert(elapsed < 200_000_000, "bomb limit rejection is fast (got " + (elapsed / 1000000).ToString() + " ms)")
+}
+
+fun FuzzNext(var state: U64) -> U64 {
+	var s = state
+	s = s ^ s >> 12u64
+	s = s ^ s << 25u64
+	s = s ^ s >> 27u64
+	state = s
+	s * 2685821657736338717u64
+}
+
+@Test
+fun TestMutationFuzz2000(t: ^testing.Test) {
+	let bases: List[List[U8]] = [HexBytes("1b5d00000402db96fae517c4531593c4c887243aa952551f5bb9b6442ce3860081bb89309465280bc153f63751ccf15e2d82eada9f65447075b51fda16a9a0129a881c4bd06e65b5b40dd173bded0f"), HexBytes("1b9e0000c47f3a47fa8016fe2f69850712eb76830397402309380831a075d63c6551a84c93f89d10404e1855b6e47476e75871bd2fe7d8c154c7b91996a4f2716a639e54e3b8a0e866183f296c634e2b376d85bef92ddcbe3c33eae5457f4deb81e5aef6271bdb68ff0fe5d20457948259c2f69c460e"), HexBytes("1b7500001ca9539f38ccca3433b2047199cbb7333c9d1cb0ffdb0f786c0b132ad01cc7ce4f441a493b64f173598f6b2b4e6d7b9900302496e869b07a6324c3abe9ab2305"), HexBytes("1b60000064fa734f3ae2d148b2ce2b7e5025769abda6a53002dd541faaa860821f2d7aea37ff09efd981a172787482ef10beb72c9c90de9a4c523c5ce1ce12755be4bf21c721bef541180ba261d81c7c0f48bfddfc237909921cc41f9094208c01"), HexBytes("8bc1010044db46a92e245b3214c553916772f2a72950159817bab25990836fe195a723f2a2ac3626b8451f18276275ff2130190003b81200407473a92e1443319a9a8a41ee11fe153c0c96c5cade721a9500afc72dbac46c1eb03e551888150040d46da99ee5976b7b88060d4631281c0c078b41100bacca6a6191544ba6870115c68436e1c0b1338edd03c532f74d8f097fe0330003"), HexBytes("1b1600000436c6d6f51fa12114f2c4e15907")]
+	var state: U64 = 0x9E3779B97F4A7C15u64
+	var iter: I64 = 0
+	for iter < 2000 {
+		let r = FuzzNext(var state)
+		let baseIdx = (r % bases.Len() as U64) as I64
+		let base = bases[baseIdx]
+		let mut = List[U8].WithCapacity(base.Len() + 8)
+		mut.AppendSlice(base.AsSlice())
+		let nMut = 1 + ((FuzzNext(var state) >> 20u64) % 4u64) as I64
+		var m: I64 = 0
+		for m < nMut {
+			let mr = FuzzNext(var state)
+			let pos = (mr % mut.Len() as U64) as I64
+			let mask = (mr >> 40u64 & 0xFFu64) as U8
+			let cur = mut[pos]
+			mut.Set(pos, cur ^ mask)
+			m += 1
+		}
+		if iter % 7 == 0 && mut.Len() > 3 {
+			let cut = 1 + iter % (mut.Len() - 1)
+			match DecompressWithLimit(mut.AsSlice()[0..cut], 262144) {
+				.Ok(out) => {
+					if out.Len() > 262144 {
+						t.Fail("fuzz output exceeded limit at iter " + iter.ToString())
+						return
+					}
+				}
+				.Err(_) => .()
+			}
+		} else {
+			match DecompressWithLimit(mut.AsSlice(), 262144) {
+				.Ok(out) => {
+					if out.Len() > 262144 {
+						t.Fail("fuzz output exceeded limit at iter " + iter.ToString())
+						return
+					}
+				}
+				.Err(_) => .()
+			}
+		}
+		iter += 1
+	}
+	t.Assert(true, "2000 mutated/truncated streams rejected or bounded without panic")
+}

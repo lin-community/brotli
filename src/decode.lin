@@ -1,0 +1,502 @@
+//! RFC 7932 Brotli stream/meta-block decoder state machine and public decompression API.
+
+def DecodeState {
+	fun ReadBits(var self, n: I64) -> I64 ! BrotliError {
+		let v = match self.br.ReadBits(n) {
+			.Some(x) => x
+			.None => return .Err(BrotliError.New(.InvalidStream, "unexpected end of stream"))
+		}
+		.Ok(v)
+	}
+
+	fun ReadSymbol(var self, tree: HuffmanTree) -> I64 ! BrotliError {
+		let v = match DecodeSymbol(var self.br, tree) {
+			.Some(x) => x
+			.None => return .Err(BrotliError.New(.InvalidStream, "truncated or invalid huffman symbol"))
+		}
+		.Ok(v)
+	}
+
+	fun Produced(self) -> I64 {
+		self.out.Len() - self.startLen
+	}
+
+	fun MaxAllowedDistance(self) -> I64 {
+		let produced = self.Produced()
+		if produced < self.windowSize {
+			produced
+		} else {
+			self.windowSize
+		}
+	}
+
+	fun ReadWindowBits(var self) -> I64 ! BrotliError {
+		let b0 = try self.ReadBits(1)
+		if b0 == 0 { return .Ok(16) }
+		let n = try self.ReadBits(3)
+		if n != 0 { return .Ok(17 + n) }
+		let m = try self.ReadBits(3)
+		if m == 0 { return .Ok(17) }
+		if m == 1 { return .Err(BrotliError.New(.InvalidStream, "invalid WBITS code")) }
+		.Ok(8 + m)
+	}
+
+	fun PushDistance(var self, distance: I64) {
+		self.dists.Set(3, self.dists[2])
+		self.dists.Set(2, self.dists[1])
+		self.dists.Set(1, self.dists[0])
+		self.dists.Set(0, distance)
+	}
+
+	fun ShortDistance(self, code: I64) -> I64 {
+		let last = self.dists[0]
+		let second = self.dists[1]
+		if code < 4 {
+			self.dists[code]
+		} else if code < 10 {
+			let k = (code - 4) / 2 + 1
+			if (code - 4) % 2 == 0 {
+				last - k
+			} else {
+				last + k
+			}
+		} else {
+			let k = (code - 10) / 2 + 1
+			if (code - 10) % 2 == 0 {
+				second - k
+			} else {
+				second + k
+			}
+		}
+	}
+
+	fun ComputeDistance(var self, dcode: I64) -> I64 ! BrotliError {
+		if dcode < 0 || dcode >= self.distAlphabet {
+			return .Err(BrotliError.New(.InvalidStream, "distance symbol out of range"))
+		}
+		if dcode < 16 {
+			let d = self.ShortDistance(dcode)
+			if d <= 0 {
+				return .Err(BrotliError.New(.InvalidStream, "non-positive backward distance"))
+			}
+			return .Ok(d)
+		}
+		if dcode < 16 + self.ndirect { return .Ok(dcode - 15) }
+		let idx = dcode - self.ndirect - 16
+		let ndistbits = 1 + (idx >> self.npostfix + 1)
+		if ndistbits > 24 {
+			return .Err(BrotliError.New(.InvalidStream, "distance extra bits out of range"))
+		}
+		let dextra = try self.ReadBits(ndistbits)
+		let hcode = idx >> self.npostfix
+		let lcode = idx & (1 << self.npostfix) - 1
+		let offset = (2 + (hcode & 1) << ndistbits) - 4
+		let dist = (offset + dextra << self.npostfix) + lcode + self.ndirect + 1
+		if dist <= 0 {
+			return .Err(BrotliError.New(.InvalidStream, "non-positive backward distance"))
+		}
+		.Ok(dist)
+	}
+
+	fun DecodeCompressedBlock(var self, mlen: I64) -> Unit ! BrotliError {
+		var catL = try ReadBlockCategory(var self.br)
+		var catI = try ReadBlockCategory(var self.br)
+		var catD = try ReadBlockCategory(var self.br)
+
+		self.npostfix = try self.ReadBits(2)
+		let ndirectRaw = try self.ReadBits(4)
+		self.ndirect = ndirectRaw << self.npostfix
+		self.distAlphabet = 16 + self.ndirect + (48 << self.npostfix)
+
+		var cmodes: List[U8] = List[U8].WithCapacity(catL.numTypes)
+		var i: I64 = 0
+		for i < catL.numTypes {
+			let mode = try self.ReadBits(2)
+			self.contextModes = self.contextModes | 1 << mode
+			cmodes.Push(mode as U8)
+			i += 1
+		}
+
+		let ntreesL = try ReadCountCode(var self.br)
+		if ntreesL > self.maxLitTrees {
+			self.maxLitTrees = ntreesL
+		}
+		var cmapL: List[U8] = if ntreesL >= 2 { try ReadContextMap(var self.br, 64 * catL.numTypes, ntreesL) } else { ZeroBytes(64 * catL.numTypes) }
+		let ntreesD = try ReadCountCode(var self.br)
+		if ntreesD > self.maxDistTrees {
+			self.maxDistTrees = ntreesD
+		}
+		var cmapD: List[U8] = if ntreesD >= 2 { try ReadContextMap(var self.br, 4 * catD.numTypes, ntreesD) } else { ZeroBytes(4 * catD.numTypes) }
+
+		var litTrees: List[HuffmanTree] = List[HuffmanTree].WithCapacity(ntreesL)
+		i = 0
+		for i < ntreesL {
+			litTrees.Push(try ReadHuffmanTree(var self.br, 256))
+			i += 1
+		}
+		var iacTrees: List[HuffmanTree] = List[HuffmanTree].WithCapacity(catI.numTypes)
+		i = 0
+		for i < catI.numTypes {
+			iacTrees.Push(try ReadHuffmanTree(var self.br, 704))
+			i += 1
+		}
+		var distTrees: List[HuffmanTree] = List[HuffmanTree].WithCapacity(ntreesD)
+		i = 0
+		for i < ntreesD {
+			distTrees.Push(try ReadHuffmanTree(var self.br, self.distAlphabet))
+			i += 1
+		}
+
+		var produced: I64 = 0
+		for produced < mlen {
+			if catI.numTypes > 1 {
+				if catI.count == 0 {
+					try SwitchBlock(var catI, var self.br)
+				}
+				catI.count -= 1
+			}
+			let iacSym = try self.ReadSymbol(iacTrees[catI.curType])
+			let cell = iacSym >> 6
+			if cell < 0 || cell > 10 {
+				return .Err(BrotliError.New(.InvalidStream, "insert-and-copy symbol out of range"))
+			}
+			let insCode = IAC_INS_BASE[cell] as I64 + (iacSym >> 3 & 7)
+			let copyCode = IAC_COPY_BASE[cell] as I64 + (iacSym & 7)
+			let implicitZero = cell < 2
+			let insertLen = INS_BASE[insCode] + try self.ReadBits(INS_EXTRA[insCode] as I64)
+			let copyLen = COPY_BASE[copyCode] + try self.ReadBits(COPY_EXTRA[copyCode] as I64)
+			if produced + insertLen > mlen {
+				return .Err(BrotliError.New(.InvalidStream, "insertion exceeds meta-block length"))
+			}
+			if self.out.Len() + insertLen > self.maxOutput {
+				return .Err(BrotliError.New(.LimitExceeded, "decompressed output exceeds limit"))
+			}
+
+			var k: I64 = 0
+			if ntreesL == 1 {
+				let singleTree = litTrees[0]
+				for k < insertLen {
+					if catL.numTypes > 1 {
+						if catL.count == 0 {
+							try SwitchBlock(var catL, var self.br)
+						}
+						catL.count -= 1
+					}
+					let litOpt = DecodeSymbol(var self.br, singleTree)
+					let lit = match litOpt {
+						.Some(v) => v
+						.None => return .Err(BrotliError.New(.InvalidStream, "truncated or invalid literal symbol"))
+					}
+					self.out.Push(lit as U8)
+					produced += 1
+					k += 1
+				}
+			} else {
+				for k < insertLen {
+					if catL.numTypes > 1 {
+						if catL.count == 0 {
+							try SwitchBlock(var catL, var self.br)
+						}
+						catL.count -= 1
+					}
+					let p1: I64 = if self.Produced() >= 1 { self.out[self.out.Len() - 1] as I64 } else { 0 }
+					let p2: I64 = if self.Produced() >= 2 { self.out[self.out.Len() - 2] as I64 } else { 0 }
+					let cid = LiteralContextId(cmodes[catL.curType] as I64, p1, p2)
+					let treeIdx: I64 = cmapL[64 * catL.curType + cid] as I64
+					if treeIdx < 0 || treeIdx >= litTrees.Len() {
+						return .Err(BrotliError.New(.InvalidStream, "literal tree index out of range"))
+					}
+					let lit = try self.ReadSymbol(litTrees[treeIdx])
+					self.out.Push(lit as U8)
+					produced += 1
+					k += 1
+				}
+			}
+			if produced == mlen { break }
+
+			if produced + copyLen > mlen {
+				return .Err(BrotliError.New(.InvalidStream, "copy exceeds meta-block length"))
+			}
+			var distance: I64 = 0
+			if implicitZero {
+				distance = self.dists[0]
+			} else {
+				if catD.numTypes > 1 {
+					if catD.count == 0 {
+						try SwitchBlock(var catD, var self.br)
+					}
+					catD.count -= 1
+				}
+				let cidd: I64 = if copyLen == 2 {
+					0
+				} else if copyLen == 3 {
+					1
+				} else if copyLen == 4 {
+					2
+				} else {
+					3
+				}
+				let dTreeIdx: I64 = if ntreesD == 1 { 0 } else { cmapD[4 * catD.curType + cidd] as I64 }
+				if dTreeIdx < 0 || dTreeIdx >= distTrees.Len() {
+					return .Err(BrotliError.New(.InvalidStream, "distance tree index out of range"))
+				}
+				let dcode = try self.ReadSymbol(distTrees[dTreeIdx])
+				distance = try self.ComputeDistance(dcode)
+				let allowedBefore = self.MaxAllowedDistance()
+				if dcode != 0 && distance <= allowedBefore {
+					self.PushDistance(distance)
+				}
+			}
+
+			let maxAllowed = self.MaxAllowedDistance()
+			if distance <= maxAllowed {
+				if distance <= 0 {
+					return .Err(BrotliError.New(.InvalidStream, "non-positive backward distance"))
+				}
+				if self.out.Len() + copyLen > self.maxOutput {
+					return .Err(BrotliError.New(.LimitExceeded, "decompressed output exceeds limit"))
+				}
+				let srcBase = self.out.Len() - distance
+				var j: I64 = 0
+				for j < copyLen {
+					let b = self.out[srcBase + j]
+					self.out.Push(b)
+					j += 1
+				}
+				if distance > self.maxBackDistance {
+					self.maxBackDistance = distance
+				}
+				produced += copyLen
+			} else {
+				if copyLen < 4 || copyLen > 24 {
+					return .Err(BrotliError.New(.DictOutOfRange, "dictionary copy length out of range"))
+				}
+				let wordId = distance - (maxAllowed + 1)
+				if wordId < 0 {
+					return .Err(BrotliError.New(.InvalidStream, "invalid dictionary reference"))
+				}
+				let ndbits = DictSizeBits(copyLen)
+				let nwords = 1 << ndbits
+				let index = wordId % nwords
+				let transformId = wordId >> ndbits
+				if transformId < 0 || transformId >= 121 {
+					return .Err(BrotliError.New(.DictOutOfRange, "dictionary transform id out of range"))
+				}
+				self.dictRefs += 1
+				if transformId > self.maxTransform {
+					self.maxTransform = transformId
+				}
+				let wordOffset = DictWordOffset(copyLen, index)
+				let outLen = DictTransformedLength(transformId, copyLen)
+				if produced + outLen > mlen {
+					return .Err(BrotliError.New(.InvalidStream, "dictionary word exceeds meta-block length"))
+				}
+				if self.out.Len() + outLen > self.maxOutput {
+					return .Err(BrotliError.New(.LimitExceeded, "decompressed output exceeds limit"))
+				}
+				AppendDictTransformed(self.out, transformId, wordOffset, copyLen)
+				produced += outLen
+			}
+		}
+		.Ok(.())
+	}
+}
+
+/// Runs the full RFC 7932 decode loop, appending output to `dst`.
+fun DecodeStream(data: Slice[U8], dst: List[U8], limits: BrotliLimits) -> DecodeStats ! BrotliError {
+	let br = BitReader.New(data)
+	var dists: List[I64] = [4, 11, 15, 16]
+	var st = DecodeState{
+		br: br
+		out: dst
+		startLen: dst.Len()
+		maxOutput: limits.maxOutputBytes
+		windowSize: 0
+		dists: dists
+		npostfix: 0
+		ndirect: 0
+		distAlphabet: 0
+		metaBlocks: 0
+		metadataBlocks: 0
+		uncompressedBlocks: 0
+		dictRefs: 0
+		maxBackDistance: 0
+		maxTransform: -1
+		maxLitTrees: 0
+		maxDistTrees: 0
+		contextModes: 0
+	}
+	let wbits = try st.ReadWindowBits()
+	if wbits < 10 || wbits > 24 {
+		return .Err(BrotliError.New(.InvalidStream, "WBITS out of range"))
+	}
+	if wbits > limits.maxWindowBits {
+		return .Err(BrotliError.New(.LimitExceeded, "stream window exceeds maxWindowBits"))
+	}
+	st.windowSize = (1 << wbits) - 16
+
+	for {
+		let isLastBit = try st.ReadBits(1)
+		let isLast = isLastBit == 1
+		if isLast {
+			let isEmpty = try st.ReadBits(1) == 1
+			if isEmpty {
+				if !st.br.FinishStream() {
+					return .Err(BrotliError.New(.InvalidStream, "trailing bytes or nonzero fill bits"))
+				}
+				break
+			}
+		}
+		let mnRaw = try st.ReadBits(2)
+		let mnibbles: I64 = if mnRaw == 3 {
+			0
+		} else if mnRaw == 0 {
+			4
+		} else {
+			mnRaw + 4
+		}
+		st.metaBlocks += 1
+		if mnibbles == 0 {
+			st.metadataBlocks += 1
+			let reserved = try st.ReadBits(1)
+			if reserved != 0 {
+				return .Err(BrotliError.New(.InvalidStream, "metadata reserved bit is set"))
+			}
+			let mskipBytes = try st.ReadBits(2)
+			var mskipLen: I64 = 0
+			if mskipBytes > 0 {
+				var v: I64 = 0
+				var bi: I64 = 0
+				for bi < mskipBytes {
+					let byte = try st.ReadBits(8)
+					if bi == mskipBytes - 1 && byte == 0 && mskipBytes > 1 {
+						return .Err(BrotliError.New(.InvalidStream, "non-canonical metadata length"))
+					}
+					v = v | byte << 8 * bi
+					bi += 1
+				}
+				mskipLen = v + 1
+			}
+			if !st.br.AlignToByte() {
+				return .Err(BrotliError.New(.InvalidStream, "nonzero metadata fill bits"))
+			}
+			if !st.br.SkipBytes(mskipLen) {
+				return .Err(BrotliError.New(.InvalidStream, "metadata extends past end of input"))
+			}
+			if isLast { break }
+			continue
+		}
+		let nibbleBits = mnibbles * 4
+		let mlenRaw = try st.ReadBits(nibbleBits)
+		if mnibbles > 4 {
+			let topShift = nibbleBits - 4
+			if mlenRaw >> topShift & 0xF == 0 {
+				return .Err(BrotliError.New(.InvalidStream, "non-canonical meta-block length"))
+			}
+		}
+		let mlen = mlenRaw + 1
+		if isLast {
+			try st.DecodeCompressedBlock(mlen)
+			break
+		}
+		let isUncompressed = try st.ReadBits(1)
+		if isUncompressed == 1 {
+			st.uncompressedBlocks += 1
+			if !st.br.AlignToByte() {
+				return .Err(BrotliError.New(.InvalidStream, "nonzero uncompressed fill bits"))
+			}
+			if st.out.Len() + mlen > st.maxOutput {
+				return .Err(BrotliError.New(.LimitExceeded, "decompressed output exceeds limit"))
+			}
+			if !st.br.CopyRawBytes(mlen, st.out) {
+				return .Err(BrotliError.New(.InvalidStream, "truncated uncompressed meta-block"))
+			}
+		} else {
+			try st.DecodeCompressedBlock(mlen)
+		}
+	}
+
+	.Ok(DecodeStats{
+		metaBlocks: st.metaBlocks
+		metadataBlocks: st.metadataBlocks
+		uncompressedBlocks: st.uncompressedBlocks
+		dictRefs: st.dictRefs
+		maxBackDistance: st.maxBackDistance
+		maxTransform: st.maxTransform
+		maxLitTrees: st.maxLitTrees
+		maxDistTrees: st.maxDistTrees
+		contextModes: st.contextModes
+	})
+}
+
+fun DecodeInitialCapacity(inputLen: I64, maxOutput: I64) -> I64 {
+	var cap = if inputLen < 1024 {
+		inputLen * 3 + 16
+	} else if inputLen < 16384 {
+		inputLen * 2
+	} else {
+		65536
+	}
+	if cap > maxOutput {
+		cap = maxOutput
+	}
+	if cap < 0 {
+		cap = 0
+	}
+	cap
+}
+
+/// Internal helper used by tests to inspect decoded feature counters.
+fun DecodeStatsFor(data: Slice[U8]) -> DecodeStats ! BrotliError {
+	let limits = BrotliLimits{}
+	let out: List[U8] = []
+	DecodeStream(data, out, limits)
+}
+
+/// Decompresses an RFC 7932 Brotli stream with default limits.
+pub fun Decompress(data: Slice[U8]) -> List[U8] ! BrotliError {
+	DecompressWithLimits(data, BrotliLimits{})
+}
+
+/// Decompresses an RFC 7932 Brotli stream with an explicit output byte cap.
+pub fun DecompressWithLimit(data: Slice[U8], maxOutput: I64) -> List[U8] ! BrotliError {
+	let limits = BrotliLimits{ maxOutputBytes: maxOutput; maxWindowBits: DEFAULT_MAX_WINDOW_BITS }
+	DecompressWithLimits(data, limits)
+}
+
+/// Decompresses an RFC 7932 Brotli stream with explicit output and window limits.
+pub fun DecompressWithLimits(data: Slice[U8], limits: BrotliLimits) -> List[U8] ! BrotliError {
+	if limits.maxOutputBytes < 0 || limits.maxWindowBits < 10 || limits.maxWindowBits > 24 {
+		return .Err(BrotliError.New(.InvalidConfig, "invalid decompression limits"))
+	}
+	let out = List[U8].WithCapacity(DecodeInitialCapacity(data.Len(), limits.maxOutputBytes))
+	let _stats = try DecodeStream(data, out, limits)
+	.Ok(out)
+}
+
+/// Decompresses an RFC 7932 Brotli stream into `dst`, appending bytes and returning bytes added.
+pub fun DecompressInto(data: Slice[U8], var dst: List[U8], maxOutput: I64) -> I64 ! BrotliError {
+	let limits = BrotliLimits{ maxOutputBytes: maxOutput; maxWindowBits: DEFAULT_MAX_WINDOW_BITS }
+	if limits.maxOutputBytes < 0 {
+		return .Err(BrotliError.New(.InvalidConfig, "invalid decompression limits"))
+	}
+	if dst.Len() > limits.maxOutputBytes {
+		return .Err(BrotliError.New(.LimitExceeded, "destination already exceeds output limit"))
+	}
+	let before = dst.Len()
+	let _stats = try DecodeStream(data, dst, limits)
+	.Ok(dst.Len() - before)
+}
+
+/// Decompresses into `dst` with explicit output and window limits; returns appended byte count.
+pub fun DecompressIntoWithLimits(data: Slice[U8], var dst: List[U8], limits: BrotliLimits) -> I64 ! BrotliError {
+	if limits.maxOutputBytes < 0 || limits.maxWindowBits < 10 || limits.maxWindowBits > 24 {
+		return .Err(BrotliError.New(.InvalidConfig, "invalid decompression limits"))
+	}
+	if dst.Len() > limits.maxOutputBytes {
+		return .Err(BrotliError.New(.LimitExceeded, "destination already exceeds output limit"))
+	}
+	let before = dst.Len()
+	let _stats = try DecodeStream(data, dst, limits)
+	.Ok(dst.Len() - before)
+}

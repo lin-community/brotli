@@ -1,0 +1,444 @@
+//! RFC 7932 Brotli compressor: quality 0 uncompressed meta-blocks and quality 1..6 LZ77 + dynamic Huffman.
+
+const ENC_CHUNK_MAX: I64 = 1_048_576
+const ENC_HASH_BITS: I64 = 14
+const ENC_HASH_SIZE: I64 = 1 << 14
+const ENC_HASH_MULT: U64 = 2654435761 as U64
+const ENC_UNCOMPRESSED_CHUNK: I64 = 65536
+
+const CL_CODE_VAL: Slice[I64] = [0, 7, 3, 2, 1, 15]
+const CL_CODE_BITS: Slice[U8] = [2 as U8, 4 as U8, 3 as U8, 2 as U8, 2 as U8, 4 as U8]
+
+struct LzCommand {
+	insertLen: I64
+	copyLen: I64
+	distance: I64
+}
+
+struct LzResult {
+	commands: List[LzCommand]
+	literals: List[U8]
+}
+
+struct MatchResult {
+	len: I64
+	dist: I64
+}
+
+struct DistResult {
+	code: I64
+	bits: I64
+	extra: I64
+}
+
+struct EncHuffman {
+	singleSym: I64
+	lengths: List[I64]
+	codes: List[I64]
+}
+
+fun WriteWindowBits(var bw: BitWriter, lgwin: I64) {
+	if lgwin == 16 {
+		bw.WriteBits(0, 1)
+		return
+	}
+	if lgwin == 17 {
+		bw.WriteBits(1, 1)
+		bw.WriteBits(0, 3)
+		bw.WriteBits(0, 3)
+		return
+	}
+	if lgwin >= 18 && lgwin <= 24 {
+		bw.WriteBits(1, 1)
+		bw.WriteBits(lgwin - 17, 3)
+		return
+	}
+	bw.WriteBits(1, 1)
+	bw.WriteBits(0, 3)
+	bw.WriteBits(lgwin - 8, 3)
+}
+
+@NoGC
+fun Hash4At(data: Slice[U8], pos: I64) -> I64 {
+	let h: U64 = data[pos] as U64 | data[pos + 1] as U64 << 8u64 | data[pos + 2] as U64 << 16u64 | data[pos + 3] as U64 << 24u64
+	(h * ENC_HASH_MULT >> (64 - ENC_HASH_BITS) as U64) as I64
+}
+
+@NoGC
+fun SearchMatch(data: Slice[U8], base: I64, p: I64, chunkLen: I64, windowSize: I64, maxChain: I64, prev: List[I64], headVal: I64) -> MatchResult {
+	var bestLen: I64 = 0
+	var bestDist: I64 = 0
+	let maxLen = chunkLen - p
+	var cur = headVal
+	var steps: I64 = 0
+	for {
+		if cur < 0 || steps >= maxChain { break }
+		if p - cur > windowSize { break }
+		var l: I64 = 0
+		for l < maxLen && data[base + cur + l] == data[base + p + l] {
+			l += 1
+		}
+		if l > bestLen {
+			bestLen = l
+			bestDist = p - cur
+			if l == maxLen { break }
+		}
+		cur = prev[cur]
+		steps += 1
+	}
+	MatchResult{ len: bestLen; dist: bestDist }
+}
+
+@NoGC
+fun InsertHashPos(data: Slice[U8], base: I64, p: I64, chunkLen: I64, head: List[I64], prev: List[I64]) {
+	if p + 4 <= chunkLen {
+		let h = Hash4At(data, base + p)
+		prev.Set(p, head[h])
+		head.Set(h, p)
+	}
+}
+
+fun LzParse(data: Slice[U8], base: I64, chunkLen: I64, windowSize: I64, maxChain: I64) -> LzResult {
+	var head: List[I64] = List[I64].WithCapacity(ENC_HASH_SIZE)
+	var i: I64 = 0
+	for i < ENC_HASH_SIZE {
+		head.Push(-1)
+		i += 1
+	}
+	var prev: List[I64] = List[I64].WithCapacity(chunkLen)
+	i = 0
+	for i < chunkLen {
+		prev.Push(-1)
+		i += 1
+	}
+	var commands: List[LzCommand] = []
+	var literals: List[U8] = []
+	var p: I64 = 0
+	var pendingLits: I64 = 0
+	for p < chunkLen {
+		var bestLen: I64 = 0
+		var bestDist: I64 = 0
+		var h: I64 = -1
+		if p + 4 <= chunkLen {
+			h = Hash4At(data, base + p)
+			let m = SearchMatch(data, base, p, chunkLen, windowSize, maxChain, prev, head[h])
+			bestLen = m.len
+			bestDist = m.dist
+			prev.Set(p, head[h])
+			head.Set(h, p)
+		}
+		if bestLen >= 4 && bestDist > 0 && bestDist <= windowSize {
+			commands.Push(LzCommand{ insertLen: pendingLits; copyLen: bestLen; distance: bestDist })
+			pendingLits = 0
+			var q = p + 1
+			for q < p + bestLen {
+				InsertHashPos(data, base, q, chunkLen, head, prev)
+				q += 1
+			}
+			p += bestLen
+		} else {
+			literals.Push(data[base + p])
+			pendingLits += 1
+			p += 1
+		}
+	}
+	if pendingLits > 0 {
+		commands.Push(LzCommand{ insertLen: pendingLits; copyLen: 0; distance: 0 })
+	}
+	LzResult{ commands: commands; literals: literals }
+}
+
+@NoGC
+fun FindLengthCode(len: I64, bases: Slice[I64], extras: Slice[U8]) -> I64 {
+	var c: I64 = 0
+	for c < bases.Len() {
+		let extra = extras[c] as I64
+		let base = bases[c]
+		let maxv = base + ((1 << extra) - 1)
+		if len >= base && len <= maxv { return c }
+		c += 1
+	}
+	bases.Len() - 1
+}
+
+@NoGC
+fun IacSymbol(insCode: I64, copyCode: I64) -> I64 {
+	let ig = insCode / 8
+	let cg = copyCode / 8
+	let base: I64 = if ig == 0 {
+		if cg == 0 {
+			128
+		} else if cg == 1 {
+			192
+		} else {
+			384
+		}
+	} else if ig == 1 {
+		if cg == 0 {
+			256
+		} else if cg == 1 {
+			320
+		} else {
+			512
+		}
+	} else {
+		if cg == 0 {
+			448
+		} else if cg == 1 {
+			576
+		} else {
+			640
+		}
+	}
+	base + (insCode % 8 << 3) + copyCode % 8
+}
+
+@NoGC
+fun CommandCopyCode(cmd: LzCommand) -> I64 {
+	if cmd.copyLen == 0 {
+		0
+	} else {
+		FindLengthCode(cmd.copyLen, COPY_BASE, COPY_EXTRA)
+	}
+}
+
+@NoGC
+fun EncodeDistance(d: I64) -> DistResult {
+	var idx: I64 = 0
+	for idx < 48 {
+		let ndistbits = 1 + (idx >> 1)
+		let offset = (2 + (idx & 1) << ndistbits) - 4
+		let base = offset + 1
+		let span = 1 << ndistbits
+		if d >= base && d < base + span {
+			return DistResult{ code: 16 + idx; bits: ndistbits; extra: d - base }
+		}
+		idx += 1
+	}
+	DistResult{ code: 16; bits: 1; extra: 0 }
+}
+
+fun WriteCodeLengthCodeLen(var bw: BitWriter, len: I64) {
+	bw.WriteBits(CL_CODE_VAL[len], CL_CODE_BITS[len] as I64)
+}
+
+/// Writes a prefix-code description (simple for <=2 symbols, complex canonical for >=3).
+fun WriteHuffmanTree(var bw: BitWriter, freq: List[I64], alphabetSize: I64) -> EncHuffman {
+	var usedSyms: List[I64] = []
+	var i: I64 = 0
+	for i < alphabetSize {
+		if freq[i] > 0 {
+			usedSyms.Push(i)
+		}
+		i += 1
+	}
+	let alphaBits = AlphabetBits(alphabetSize)
+	if usedSyms.Len() <= 2 {
+		let used = usedSyms.Len()
+		var single: I64 = -1
+		var lengths: List[I64] = List[I64].WithCapacity(alphabetSize)
+		i = 0
+		for i < alphabetSize {
+			lengths.Push(0)
+			i += 1
+		}
+		bw.WriteBits(1, 2)
+		if used == 0 {
+			single = 0
+			bw.WriteBits(0, 2)
+			bw.WriteBits(0, alphaBits)
+		} else if used == 1 {
+			single = usedSyms[0]
+			bw.WriteBits(0, 2)
+			bw.WriteBits(single, alphaBits)
+		} else {
+			lengths.Set(usedSyms[0], 1)
+			lengths.Set(usedSyms[1], 1)
+			bw.WriteBits(1, 2)
+			bw.WriteBits(usedSyms[0], alphaBits)
+			bw.WriteBits(usedSyms[1], alphaBits)
+		}
+		let codes = BuildCanonicalCodes(lengths)
+		return EncHuffman{ singleSym: single; lengths: lengths; codes: codes }
+	}
+
+	let lengths = BuildCodeLengths(freq, alphabetSize)
+	let codes = BuildCanonicalCodes(lengths)
+	bw.WriteBits(0, 2)
+	// Fixed code-length-code: symbols 0..15 have length 4 (Kraft sum 32), 16/17 unused.
+	var clLens: List[I64] = List[I64].WithCapacity(18)
+	i = 0
+	for i < 18 {
+		clLens.Push(0)
+		i += 1
+	}
+	i = 0
+	for i < 18 {
+		let sym = CODE_LEN_ORDER[i] as I64
+		let len = if sym <= 15 { 4 } else { 0 }
+		clLens.Set(sym, len)
+		WriteCodeLengthCodeLen(var bw, len)
+		i += 1
+	}
+	let clCodes = BuildCanonicalCodes(clLens)
+	var lastNonZero: I64 = alphabetSize - 1
+	for lastNonZero > 0 && lengths[lastNonZero] == 0 {
+		lastNonZero -= 1
+	}
+	i = 0
+	for i <= lastNonZero {
+		let len = lengths[i]
+		bw.WritePrefix(clCodes[len], 4)
+		i += 1
+	}
+	EncHuffman{ singleSym: -1; lengths: lengths; codes: codes }
+}
+
+fun WriteSymbol(var bw: BitWriter, tree: EncHuffman, sym: I64) {
+	if tree.singleSym >= 0 { return }
+	let len = tree.lengths[sym]
+	if len > 0 {
+		bw.WritePrefix(tree.codes[sym], len)
+	}
+}
+
+@NoGC
+fun CountCommandFreqs(lz: LzResult, litFreq: List[I64], iacFreq: List[I64], distFreq: List[I64]) {
+	var litIdx: I64 = 0
+	var ci: I64 = 0
+	for ci < lz.commands.Len() {
+		let cmd = lz.commands[ci]
+		let insCode = FindLengthCode(cmd.insertLen, INS_BASE, INS_EXTRA)
+		let copyCode = CommandCopyCode(cmd)
+		let iacSym = IacSymbol(insCode, copyCode)
+		iacFreq.Set(iacSym, iacFreq[iacSym] + 1)
+		var k: I64 = 0
+		for k < cmd.insertLen {
+			let lit = lz.literals[litIdx] as I64
+			litFreq.Set(lit, litFreq[lit] + 1)
+			litIdx += 1
+			k += 1
+		}
+		if cmd.copyLen > 0 {
+			let dr = EncodeDistance(cmd.distance)
+			distFreq.Set(dr.code, distFreq[dr.code] + 1)
+		}
+		ci += 1
+	}
+}
+
+fun ZeroI64List(n: I64) -> List[I64] {
+	var out: List[I64] = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0)
+		i += 1
+	}
+	out
+}
+
+fun WriteCompressedBlock(var bw: BitWriter, lz: LzResult, litFreq: List[I64], iacFreq: List[I64], distFreq: List[I64], chunkLen: I64) {
+	var mnCode: I64 = 0
+	var nibbles: I64 = 4
+	if chunkLen > 65536 {
+		if chunkLen <= 1_048_576 {
+			mnCode = 1
+			nibbles = 5
+		} else {
+			mnCode = 2
+			nibbles = 6
+		}
+	}
+	bw.WriteBits(0, 1)
+	bw.WriteBits(mnCode, 2)
+	bw.WriteBits(chunkLen - 1, nibbles * 4)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 4)
+	bw.WriteBits(0, 2)
+	bw.WriteBits(0, 1)
+	bw.WriteBits(0, 1)
+
+	let litTree = WriteHuffmanTree(var bw, litFreq, 256)
+	let iacTree = WriteHuffmanTree(var bw, iacFreq, 704)
+	let distTree = WriteHuffmanTree(var bw, distFreq, 64)
+
+	var litIdx: I64 = 0
+	var ci: I64 = 0
+	for ci < lz.commands.Len() {
+		let cmd = lz.commands[ci]
+		let insCode = FindLengthCode(cmd.insertLen, INS_BASE, INS_EXTRA)
+		let copyCode = CommandCopyCode(cmd)
+		let iacSym = IacSymbol(insCode, copyCode)
+		WriteSymbol(var bw, iacTree, iacSym)
+		bw.WriteBits(cmd.insertLen - INS_BASE[insCode], INS_EXTRA[insCode] as I64)
+		let copyExtraVal = if cmd.copyLen == 0 { 0 } else { cmd.copyLen - COPY_BASE[copyCode] }
+		bw.WriteBits(copyExtraVal, COPY_EXTRA[copyCode] as I64)
+		var k: I64 = 0
+		for k < cmd.insertLen {
+			let lit = lz.literals[litIdx] as I64
+			WriteSymbol(var bw, litTree, lit)
+			litIdx += 1
+			k += 1
+		}
+		if cmd.copyLen > 0 {
+			let dr = EncodeDistance(cmd.distance)
+			WriteSymbol(var bw, distTree, dr.code)
+			bw.WriteBits(dr.extra, dr.bits)
+		}
+		ci += 1
+	}
+}
+
+/// Compresses bytes into a valid RFC 7932 Brotli stream using default options.
+pub fun Compress(data: Slice[U8]) -> List[U8] ! BrotliError {
+	CompressWithOptions(data, CompressOptions{})
+}
+
+/// Compresses bytes into a valid RFC 7932 Brotli stream with explicit quality (0..6) and lgwin (10..24).
+pub fun CompressWithOptions(data: Slice[U8], opts: CompressOptions) -> List[U8] ! BrotliError {
+	if opts.quality < 0 || opts.quality > 6 {
+		return .Err(BrotliError.New(.InvalidConfig, "quality must be in 0..6"))
+	}
+	if opts.lgwin < 10 || opts.lgwin > 24 {
+		return .Err(BrotliError.New(.InvalidConfig, "lgwin must be in 10..24"))
+	}
+	let hint = data.Len() + data.Len() / 8 + 64
+	let out = List[U8].WithCapacity(hint)
+	var bw = BitWriter.New(out)
+	WriteWindowBits(var bw, opts.lgwin)
+	let windowSize = (1 << opts.lgwin) - 16
+	if opts.quality == 0 {
+		var pos: I64 = 0
+		for pos < data.Len() {
+			let rem = data.Len() - pos
+			let chunk = if rem > ENC_UNCOMPRESSED_CHUNK { ENC_UNCOMPRESSED_CHUNK } else { rem }
+			bw.WriteBits(0, 1)
+			bw.WriteBits(0, 2)
+			bw.WriteBits(chunk - 1, 16)
+			bw.WriteBits(1, 1)
+			bw.AlignToByte()
+			bw.WriteRaw(data, pos, chunk)
+			pos += chunk
+		}
+	} else {
+		var pos: I64 = 0
+		for pos < data.Len() {
+			let rem = data.Len() - pos
+			let chunk = if rem > ENC_CHUNK_MAX { ENC_CHUNK_MAX } else { rem }
+			let lz = LzParse(data, pos, chunk, windowSize, 1 << opts.quality)
+			let litFreq = ZeroI64List(256)
+			let iacFreq = ZeroI64List(704)
+			let distFreq = ZeroI64List(64)
+			CountCommandFreqs(lz, litFreq, iacFreq, distFreq)
+			WriteCompressedBlock(var bw, lz, litFreq, iacFreq, distFreq, chunk)
+			pos += chunk
+		}
+	}
+	bw.WriteBits(1, 1)
+	bw.WriteBits(1, 1)
+	.Ok(bw.Finish())
+}

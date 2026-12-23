@@ -1,0 +1,88 @@
+//! Structured errors, limits, and compression options for `brotli`.
+
+/// Default maximum decompressed output size (64 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: I64 = 67_108_864
+
+/// Default maximum allowed stream window bits (RFC 7932 maximum is 24).
+pub const DEFAULT_MAX_WINDOW_BITS: I64 = 24
+
+/// Error category returned by every fallible `brotli` operation.
+pub enum BrotliErrorKind {
+	/// The compressed stream is malformed, truncated, or violates the format.
+	InvalidStream
+	/// A Huffman prefix code description is malformed.
+	CorruptHuffman
+	/// A static dictionary reference has an invalid length or transform id.
+	DictOutOfRange
+	/// A configured output or window limit was exceeded.
+	LimitExceeded
+	/// Caller supplied invalid options or limits.
+	InvalidConfig
+}
+
+def BrotliErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidStream => "invalid stream"
+			.CorruptHuffman => "corrupt huffman"
+			.DictOutOfRange => "dictionary out of range"
+			.LimitExceeded => "limit exceeded"
+			.InvalidConfig => "invalid config"
+		}
+	}
+}
+
+/// Structured error returned by `brotli` encode and decode APIs.
+pub struct BrotliError {
+	pub kind: BrotliErrorKind
+	pub message: String
+}
+
+def BrotliError {
+	/// Creates an error with an explicit kind and human-readable message.
+	pub fun New(kind: BrotliErrorKind, message: String) -> BrotliError {
+		BrotliError{ kind: kind; message: message }
+	}
+
+	/// Returns the structured error kind.
+	pub fun Kind(self) -> BrotliErrorKind {
+		self.kind
+	}
+}
+
+def BrotliError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "brotli: " + self.kind.ToString() }
+		"brotli: " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Limits enforced by decompression entry points.
+pub struct BrotliLimits {
+	/// Hard cap on total uncompressed output bytes (default 64 MiB).
+	pub maxOutputBytes: I64 = DEFAULT_MAX_OUTPUT_BYTES
+	/// Largest accepted RFC 7932 window size in bits (10..24, default 24).
+	pub maxWindowBits: I64 = DEFAULT_MAX_WINDOW_BITS
+}
+
+def BrotliLimits {
+	/// Returns the default decompression limits (64 MiB output, window bits 24).
+	pub fun Default() -> BrotliLimits {
+		BrotliLimits{}
+	}
+}
+
+/// Options controlling compression quality and window size.
+pub struct CompressOptions {
+	/// Compression quality 0..6: 0 = uncompressed meta-blocks, 1..6 = LZ77 + Huffman.
+	pub quality: I64 = 4
+	/// Sliding window bits 10..24 (default 22, matching common RFC 7932 practice).
+	pub lgwin: I64 = 22
+}
+
+def CompressOptions {
+	/// Returns default compression options (quality 4, lgwin 22).
+	pub fun Default() -> CompressOptions {
+		CompressOptions{}
+	}
+}

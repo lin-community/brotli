@@ -1,0 +1,60 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.hash
+import std.testing
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-069
+const RaceComp: Slice[U8] = b"\x1b\x1f\x01\0\x04\x826\xd7)\xf13\xcc,U1I\xbb\xd5K\xbb\x15\xa6\xca\x8f\xb1!2-\xdbq%[\xb9\xb6D,\xe3\xa6\xaak\x7f\x96\x11\xc9S\xf67Q\xcc\xf1^-\x92\xab\xab\xfd\xd0\xb6H%!\xd6\x24D\xa1a\x98\xbf\xb0\0"
+const RaceRawLen: I64 = 288
+const RaceRawCrc: U32 = 3025379216u32
+
+fun RaceDecompressWorker(gate: Channel[I64], iters: I64) -> Bool {
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let token = <-gate ?? 0
+		match DecompressWithLimit(RaceComp, RaceRawLen) {
+			.Ok(out) => {
+				if out.Len() != RaceRawLen {
+					ok = false
+				}
+				if hash.Crc32(out.AsSlice()) != RaceRawCrc {
+					ok = false
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		_ = gate <- token
+		i += 1
+	}
+	if ok {
+		true
+	} else {
+		false
+	}
+}
+
+@Test
+fun TestConcurrentDecompressSharedInput(t: ^testing.Test) {
+	let gate = Channel[I64].New(4)
+	var g: I64 = 0
+	for g < 4 {
+		_ = gate.TrySend(g)
+		g += 1
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn RaceDecompressWorker(gate, 220))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "4 concurrent workers decompressed shared RFC 7932 stream 220 times with exact CRC")
+}

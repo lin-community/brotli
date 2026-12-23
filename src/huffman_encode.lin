@@ -1,0 +1,260 @@
+//! Encoder-side canonical Huffman length and code construction (frequency -> length-limited code).
+
+// --- Encoder-side length and canonical code construction ---
+
+fun HeapLess(weights: List[I64], a: I64, b: I64) -> Bool {
+	let wa = weights[a]
+	let wb = weights[b]
+	if wa != wb {
+		wa < wb
+	} else {
+		a < b
+	}
+}
+
+fun HeapPush(var heap: List[I64], weights: List[I64], node: I64) {
+	heap.Push(node)
+	var i = heap.Len() - 1
+	for i > 0 {
+		let parent = (i - 1) / 2
+		if HeapLess(weights, heap[i], heap[parent]) {
+			let tmp = heap[i]
+			heap.Set(i, heap[parent])
+			heap.Set(parent, tmp)
+			i = parent
+		} else {
+			return
+		}
+	}
+}
+
+fun HeapPop(var heap: List[I64], weights: List[I64]) -> I64 {
+	let top = heap[0]
+	let last = heap[heap.Len() - 1]
+	_ = heap.Pop()
+	let n = heap.Len()
+	if n == 0 { return top }
+	heap.Set(0, last)
+	var i: I64 = 0
+	for {
+		let l = i * 2 + 1
+		let r = l + 1
+		var best = i
+		if l < n && HeapLess(weights, heap[l], heap[best]) {
+			best = l
+		}
+		if r < n && HeapLess(weights, heap[r], heap[best]) {
+			best = r
+		}
+		if best == i { break }
+		let tmp = heap[i]
+		heap.Set(i, heap[best])
+		heap.Set(best, tmp)
+		i = best
+	}
+	top
+}
+
+fun InsertionSortByFreq(leafIds: List[I64], leafSym: List[I64], leafFreq: List[I64]) {
+	var i: I64 = 1
+	for i < leafIds.Len() {
+		let curId = leafIds[i]
+		let curSym = leafSym[curId]
+		let curFreq = leafFreq[curId]
+		var j = i - 1
+		for j >= 0 {
+			let jId = leafIds[j]
+			let jFreq = leafFreq[jId]
+			if jFreq > curFreq || jFreq == curFreq && leafSym[jId] > curSym {
+				leafIds.Set(j + 1, jId)
+				j -= 1
+			} else {
+				break
+			}
+		}
+		leafIds.Set(j + 1, curId)
+		i += 1
+	}
+}
+
+/// Builds complete canonical code lengths (max length 15) for encoder symbol frequencies.
+fun BuildCodeLengths(freq: List[I64], n: I64) -> List[I64] {
+	var lengths: List[I64] = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		lengths.Push(0)
+		i += 1
+	}
+	var leafSym: List[I64] = []
+	var leafFreq: List[I64] = []
+	i = 0
+	for i < n {
+		if freq[i] > 0 {
+			leafSym.Push(i)
+			leafFreq.Push(freq[i])
+		}
+		i += 1
+	}
+	let used = leafSym.Len()
+	if used == 0 { return lengths }
+	if used == 1 {
+		lengths.Set(leafSym[0], 1)
+		return lengths
+	}
+
+	var weights: List[I64] = []
+	var parent: List[I64] = []
+	var heap: List[I64] = []
+	i = 0
+	for i < used {
+		weights.Push(leafFreq[i])
+		parent.Push(-1)
+		HeapPush(var heap, weights, i)
+		i += 1
+	}
+	for heap.Len() > 1 {
+		let a = HeapPop(var heap, weights)
+		let b = HeapPop(var heap, weights)
+		let p = weights.Len()
+		weights.Push(weights[a] + weights[b])
+		parent.Push(-1)
+		parent.Set(a, p)
+		parent.Set(b, p)
+		HeapPush(var heap, weights, p)
+	}
+
+	let root = heap[0]
+	var depths: List[I64] = List[I64].WithCapacity(used)
+	var overflow: I64 = 0
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	i = 0
+	for i < used {
+		var d: I64 = 0
+		var cur = i
+		for cur != root && cur >= 0 {
+			cur = parent[cur]
+			d += 1
+		}
+		if d > HUFF_MAX_BITS {
+			overflow += 1
+			d = HUFF_MAX_BITS
+		}
+		depths.Push(d)
+		blCount.Set(d, blCount[d] + 1)
+		i += 1
+	}
+	if overflow > 0 {
+		for overflow > 0 {
+			var bits = HUFF_MAX_BITS - 1
+			for bits > 0 && blCount[bits] == 0 {
+				bits -= 1
+			}
+			if bits <= 0 { break }
+			blCount.Set(bits, blCount[bits] - 1)
+			blCount.Set(bits + 1, blCount[bits + 1] + 2)
+			blCount.Set(HUFF_MAX_BITS, blCount[HUFF_MAX_BITS] - 1)
+			overflow -= 2
+		}
+		var order: List[I64] = []
+		i = 0
+		for i < used {
+			order.Push(i)
+		}
+		InsertionSortByFreq(order, leafSym, leafFreq)
+		var pos: I64 = 0
+		var bits = HUFF_MAX_BITS
+		for bits >= 1 {
+			var c = blCount[bits]
+			for c > 0 {
+				let leafIdx = order[pos]
+				lengths.Set(leafSym[leafIdx], bits)
+				pos += 1
+				c -= 1
+			}
+			bits -= 1
+		}
+	} else {
+		i = 0
+		for i < used {
+			lengths.Set(leafSym[i], depths[i])
+			i += 1
+		}
+	}
+
+	// Safety net: verify Kraft equality; fall back to a balanced complete code if needed.
+	var sum: I64 = 0
+	i = 0
+	for i < n {
+		let len = lengths[i]
+		if len > 0 {
+			if len > HUFF_MAX_BITS {
+				sum = -1
+				break
+			}
+			sum += 32768 >> len
+		}
+		i += 1
+	}
+	if sum != 32768 {
+		// Balanced complete code: 2^b <= used < 2^(b+1).
+		var b: I64 = 0
+		for 1 << b + 1 <= used {
+			b += 1
+		}
+		let shortCount = (1 << b + 1) - used
+		var order: List[I64] = []
+		i = 0
+		for i < used {
+			order.Push(i)
+		}
+		InsertionSortByFreq(order, leafSym, leafFreq)
+		// More frequent symbols get the shorter codes.
+		var pos: I64 = 0
+		for pos < used {
+			let leafIdx = order[used - 1 - pos]
+			let len = if pos < shortCount { b } else { b + 1 }
+			lengths.Set(leafSym[leafIdx], len)
+			pos += 1
+		}
+	}
+	lengths
+}
+
+/// Computes canonical MSB-first codes for every symbol; unused symbols get code 0.
+fun BuildCanonicalCodes(lengths: List[I64]) -> List[I64] {
+	let n = lengths.Len()
+	var codes: List[I64] = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		codes.Push(0)
+		i += 1
+	}
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	i = 0
+	for i < n {
+		let len = lengths[i]
+		if len > 0 {
+			blCount.Set(len, blCount[len] + 1)
+		}
+		i += 1
+	}
+	var nextCode: Array[I64, 16] = Array[I64, 16].Zero()
+	var code: I64 = 0
+	var bits: I64 = 1
+	for bits <= HUFF_MAX_BITS {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+	i = 0
+	for i < n {
+		let len = lengths[i]
+		if len > 0 {
+			let c = nextCode[len]
+			nextCode.Set(len, c + 1)
+			codes.Set(i, c)
+		}
+		i += 1
+	}
+	codes
+}

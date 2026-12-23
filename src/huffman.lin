@@ -1,0 +1,410 @@
+//! Canonical Huffman prefix code construction, two-level decoding tables, and encoding helpers.
+
+const HUFF_MAX_BITS: I64 = 15
+const HUFF_ROOT_BITS: I64 = 8
+const CODE_LEN_ORDER: Slice[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8, 0 as U8, 5 as U8, 17 as U8, 6 as U8, 16 as U8, 7 as U8, 8 as U8, 9 as U8, 10 as U8, 11 as U8, 12 as U8, 13 as U8, 14 as U8, 15 as U8]
+
+/// Reverses the low `len` bits of `code` (canonical MSB-first code -> LSB-first integer).
+@NoGC
+fun ReverseBits(code: I64, len: I64) -> I64 {
+	var r: I64 = 0
+	var c = code
+	var i: I64 = 0
+	for i < len {
+		r = r << 1 | c & 1
+		c = c >> 1
+		i += 1
+	}
+	r
+}
+
+/// Reads `n` bits or fails with `.InvalidStream` on unexpected end of input.
+fun TakeBits(var br: BitReader, n: I64) -> I64 ! BrotliError {
+	let v = match br.ReadBits(n) {
+		.Some(x) => x
+		.None => return .Err(BrotliError.New(.InvalidStream, "unexpected end of stream"))
+	}
+	.Ok(v)
+}
+
+/// Smallest bit width able to represent values `0..alphabetSize-1`.
+@NoGC
+fun AlphabetBits(alphabetSize: I64) -> I64 {
+	var bits: I64 = 0
+	for 1 << bits < alphabetSize {
+		bits += 1
+	}
+	bits
+}
+
+/// Decoded Huffman prefix tree using a two-level lookup table.
+struct HuffmanTree {
+	singleSym: I64
+	rootBits: I64
+	maxLen: I64
+	subBits: I64
+	root: List[I32]
+	subs: List[I32]
+}
+
+/// Builds a canonical Huffman decoding tree from per-symbol code lengths (0 = unused).
+fun BuildHuffmanTree(lengths: List[I64], allowSingle: Bool) -> HuffmanTree ! BrotliError {
+	let n = lengths.Len()
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	var used: I64 = 0
+	var singleSym: I64 = -1
+	var maxLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let len = lengths[i]
+		if len < 0 || len > HUFF_MAX_BITS {
+			return .Err(BrotliError.New(.CorruptHuffman, "code length out of range"))
+		}
+		if len > 0 {
+			used += 1
+			singleSym = i
+			blCount.Set(len, blCount[len] + 1)
+			if len > maxLen {
+				maxLen = len
+			}
+		}
+		i += 1
+	}
+	if used == 0 {
+		return .Err(BrotliError.New(.CorruptHuffman, "empty prefix code"))
+	}
+	if used == 1 {
+		if !allowSingle {
+			return .Err(BrotliError.New(.CorruptHuffman, "complex prefix code with one symbol"))
+		}
+		let emptyRoot: List[I32] = []
+		let emptySubs: List[I32] = []
+		return .Ok(HuffmanTree{
+			singleSym: singleSym
+			rootBits: 0
+			maxLen: 0
+			subBits: 0
+			root: emptyRoot
+			subs: emptySubs
+		})
+	}
+
+	var space: I64 = 32768
+	i = 0
+	for i < n {
+		let len = lengths[i]
+		if len > 0 {
+			space -= 32768 >> len
+			if space < 0 {
+				return .Err(BrotliError.New(.CorruptHuffman, "oversubscribed prefix code"))
+			}
+		}
+		i += 1
+	}
+	if space != 0 {
+		return .Err(BrotliError.New(.CorruptHuffman, "incomplete prefix code"))
+	}
+
+	var nextCode: Array[I64, 16] = Array[I64, 16].Zero()
+	var code: I64 = 0
+	var bits: I64 = 1
+	for bits <= HUFF_MAX_BITS {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+
+	let rootBits = if maxLen < HUFF_ROOT_BITS { maxLen } else { HUFF_ROOT_BITS }
+	let subBits = maxLen - rootBits
+	let rootSize = 1 << rootBits
+	let subSize = 1 << subBits
+
+	var root: List[I32] = List[I32].WithCapacity(rootSize)
+	i = 0
+	for i < rootSize {
+		root.Push(0 as I32)
+		i += 1
+	}
+	var subs: List[I32] = []
+	var subIndex: List[I64] = List[I64].WithCapacity(rootSize)
+	i = 0
+	for i < rootSize {
+		subIndex.Push(-1)
+		i += 1
+	}
+
+	let lowMask = (1 << rootBits) - 1
+	var sym: I64 = 0
+	for sym < n {
+		let len = lengths[sym]
+		if len > 0 {
+			let c = nextCode[len]
+			nextCode.Set(len, c + 1)
+			let rev = ReverseBits(c, len)
+			let entry = (sym << 5 | len) as I32
+			if len <= rootBits {
+				let step = 1 << len
+				var idx = rev
+				for idx < rootSize {
+					root.Set(idx, entry)
+					idx += step
+				}
+			} else {
+				let prefix = rev & lowMask
+				var subIdx = subIndex[prefix]
+				if subIdx < 0 {
+					subIdx = subs.Len() / subSize
+					subIndex.Set(prefix, subIdx)
+					var z: I64 = 0
+					for z < subSize {
+						subs.Push(0 as I32)
+						z += 1
+					}
+					root.Set(prefix, -(subIdx + 1) as I32)
+				}
+				let remLen = len - rootBits
+				let remRev = rev >> rootBits
+				let base = subIdx * subSize
+				let step = 1 << remLen
+				var idx = remRev
+				for idx < subSize {
+					subs.Set(base + idx, entry)
+					idx += step
+				}
+			}
+		}
+		sym += 1
+	}
+
+	.Ok(HuffmanTree{
+		singleSym: -1
+		rootBits: rootBits
+		maxLen: maxLen
+		subBits: subBits
+		root: root
+		subs: subs
+	})
+}
+
+/// Decodes the next symbol using `tree` and consumes its code bits; `.None` on invalid/truncated code.
+@Inline
+fun DecodeSymbol(var br: BitReader, tree: HuffmanTree) -> ?I64 {
+	if tree.singleSym >= 0 { return .Some(tree.singleSym) }
+	let raw = match br.PeekBits(16) {
+		.Some(v) => v
+		.None => return .None
+	}
+	let avail = br.Available()
+	let rootMask = (1 << tree.rootBits) - 1
+	let rootIdx = raw & rootMask
+	let entry = tree.root[rootIdx] as I64
+	if entry > 0 {
+		let len = entry & 31
+		if len > avail { return .None }
+		if !br.DropBits(len) { return .None }
+		return .Some(entry >> 5)
+	}
+	if entry == 0 { return .None }
+	let subIdx = -entry - 1
+	let subMask = (1 << tree.subBits) - 1
+	let subEntryIdx = raw >> tree.rootBits & subMask
+	let subPos = subIdx * (1 << tree.subBits) + subEntryIdx
+	if subPos < 0 || subPos >= tree.subs.Len() { return .None }
+	let e2 = tree.subs[subPos] as I64
+	if e2 <= 0 { return .None }
+	let len2 = e2 & 31
+	if len2 > avail { return .None }
+	if !br.DropBits(len2) { return .None }
+	.Some(e2 >> 5)
+}
+
+/// Reads one code-length-code length (0..5) using the fixed variable-length code.
+fun ReadCodeLengthCodeLength(var br: BitReader) -> I64 ! BrotliError {
+	let b0 = try TakeBits(var br, 1)
+	if b0 == 0 {
+		let b1 = try TakeBits(var br, 1)
+		return .Ok(if b1 == 0 { 0 } else { 3 })
+	}
+	let b1 = try TakeBits(var br, 1)
+	if b1 == 0 { return .Ok(4) }
+	let b2 = try TakeBits(var br, 1)
+	if b2 == 0 { return .Ok(2) }
+	let b3 = try TakeBits(var br, 1)
+	if b3 == 0 { return .Ok(1) }
+	.Ok(5)
+}
+
+/// Reads a complete simple or complex prefix code description and builds its decode tree.
+fun ReadHuffmanTree(var br: BitReader, alphabetSize: I64) -> HuffmanTree ! BrotliError {
+	let selector = try TakeBits(var br, 2)
+	if selector == 1 { return ReadSimpleTree(var br, alphabetSize) }
+	ReadComplexTree(var br, alphabetSize, selector)
+}
+
+fun ReadSimpleTree(var br: BitReader, alphabetSize: I64) -> HuffmanTree ! BrotliError {
+	let nsym = try TakeBits(var br, 2) + 1
+	let alphaBits = AlphabetBits(alphabetSize)
+	let symbols: List[I64] = []
+	var i: I64 = 0
+	for i < nsym {
+		let sym = try TakeBits(var br, alphaBits)
+		if sym >= alphabetSize {
+			return .Err(BrotliError.New(.CorruptHuffman, "simple prefix code symbol out of range"))
+		}
+		var j: I64 = 0
+		for j < symbols.Len() {
+			if symbols[j] == sym {
+				return .Err(BrotliError.New(.CorruptHuffman, "duplicate simple prefix code symbol"))
+			}
+			j += 1
+		}
+		symbols.Push(sym)
+		i += 1
+	}
+	var lengths: List[I64] = List[I64].WithCapacity(alphabetSize)
+	i = 0
+	for i < alphabetSize {
+		lengths.Push(0)
+		i += 1
+	}
+	if nsym == 1 {
+		let sym = symbols[0]
+		let emptyRoot: List[I32] = []
+		let emptySubs: List[I32] = []
+		return .Ok(HuffmanTree{
+			singleSym: sym
+			rootBits: 0
+			maxLen: 0
+			subBits: 0
+			root: emptyRoot
+			subs: emptySubs
+		})
+	}
+	if nsym == 2 {
+		lengths.Set(symbols[0], 1)
+		lengths.Set(symbols[1], 1)
+	} else if nsym == 3 {
+		lengths.Set(symbols[0], 1)
+		lengths.Set(symbols[1], 2)
+		lengths.Set(symbols[2], 2)
+	} else {
+		let treeSelect = try TakeBits(var br, 1)
+		if treeSelect == 0 {
+			lengths.Set(symbols[0], 2)
+			lengths.Set(symbols[1], 2)
+			lengths.Set(symbols[2], 2)
+			lengths.Set(symbols[3], 2)
+		} else {
+			lengths.Set(symbols[0], 1)
+			lengths.Set(symbols[1], 2)
+			lengths.Set(symbols[2], 3)
+			lengths.Set(symbols[3], 3)
+		}
+	}
+	BuildHuffmanTree(lengths, false)
+}
+
+fun ReadComplexTree(var br: BitReader, alphabetSize: I64, hskip: I64) -> HuffmanTree ! BrotliError {
+	var clLens: List[I64] = List[I64].WithCapacity(18)
+	var k: I64 = 0
+	for k < 18 {
+		clLens.Push(0)
+		k += 1
+	}
+	var space: I64 = 32
+	var nonZero: I64 = 0
+	var idx = hskip
+	for idx < 18 && space > 0 {
+		let sym = CODE_LEN_ORDER[idx] as I64
+		let len = try ReadCodeLengthCodeLength(var br)
+		clLens.Set(sym, len)
+		if len != 0 {
+			nonZero += 1
+			space -= 32 >> len
+			if space < 0 {
+				return .Err(BrotliError.New(.CorruptHuffman, "oversubscribed code-length code"))
+			}
+		}
+		idx += 1
+	}
+	if nonZero == 0 {
+		return .Err(BrotliError.New(.CorruptHuffman, "empty code-length code"))
+	}
+	var clTree: HuffmanTree = if space == 0 {
+		let t = try BuildHuffmanTree(clLens, false)
+		t
+	} else {
+		if nonZero != 1 || idx < 18 {
+			return .Err(BrotliError.New(.CorruptHuffman, "incomplete code-length code"))
+		}
+		let t = try BuildHuffmanTree(clLens, true)
+		t
+	}
+
+	var lengths: List[I64] = List[I64].WithCapacity(alphabetSize)
+	var i: I64 = 0
+	for i < alphabetSize {
+		lengths.Push(0)
+		i += 1
+	}
+	var symbol: I64 = 0
+	var space2: I64 = 32768
+	var prevLen: I64 = 8
+	var repeat: I64 = 0
+	var repeatCodeLen: I64 = -1
+	for symbol < alphabetSize && space2 > 0 {
+		let codeOpt = DecodeSymbol(var br, clTree)
+		let code = match codeOpt {
+			.Some(v) => v
+			.None => return .Err(BrotliError.New(.CorruptHuffman, "invalid code-length symbol"))
+		}
+		if code < 16 {
+			repeat = 0
+			repeatCodeLen = -1
+			lengths.Set(symbol, code)
+			symbol += 1
+			if code != 0 {
+				prevLen = code
+				space2 -= 32768 >> code
+				if space2 < 0 {
+					return .Err(BrotliError.New(.CorruptHuffman, "oversubscribed prefix code"))
+				}
+			}
+		} else if code == 16 || code == 17 {
+			let extraBits = if code == 16 { 2 } else { 3 }
+			let newLen = if code == 16 { prevLen } else { 0 }
+			if repeatCodeLen != newLen {
+				repeat = 0
+				repeatCodeLen = newLen
+			}
+			let oldRepeat = repeat
+			if repeat > 0 {
+				repeat = repeat - 2 << extraBits
+			}
+			let extra = try TakeBits(var br, extraBits)
+			repeat += extra + 3
+			let delta = repeat - oldRepeat
+			if symbol + delta > alphabetSize {
+				return .Err(BrotliError.New(.CorruptHuffman, "code length repeat overflow"))
+			}
+			var j: I64 = 0
+			for j < delta {
+				lengths.Set(symbol + j, newLen)
+				j += 1
+			}
+			symbol += delta
+			if newLen != 0 {
+				space2 -= delta * (32768 >> newLen)
+				if space2 < 0 {
+					return .Err(BrotliError.New(.CorruptHuffman, "oversubscribed prefix code"))
+				}
+			}
+		} else {
+			return .Err(BrotliError.New(.CorruptHuffman, "invalid code-length symbol value"))
+		}
+	}
+	if space2 != 0 {
+		return .Err(BrotliError.New(.CorruptHuffman, "incomplete prefix code"))
+	}
+	BuildHuffmanTree(lengths, false)
+}

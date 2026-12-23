@@ -1,0 +1,146 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchTextSample(idx: I64, targetBytes: I64) -> String {
+	let phrases: Slice[String] = ["The quick brown fox jumps over the lazy dog while Brotli compresses text. ", "RFC 7932 defines meta-blocks, context modeling and a 122784 byte dictionary. ", "Lin community package benchmarks rotate deterministic varied samples. ", "Compression pipelines combine LZ77 backward references with Huffman codes. ", "Brotli static dictionary transforms include uppercase and suffix additions. ", "Streaming windows range from one kilobyte up to sixteen megabytes minus header. "]
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for sb.Len() < targetBytes {
+		sb.Append(phrases[(i + idx) % phrases.Len()])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BenchJsonSample(idx: I64, targetBytes: I64) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for sb.Len() < targetBytes {
+		sb.Append("{\"id\":${i}, \"sample\":${idx}, \"data\":\"")
+		sb.Append("The quick brown fox jumps over the lazy dog. Brotli RFC 7932 context data. ")
+		sb.Append("""
+			value=${i} stage=${idx} status=READY"}
+
+			""")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BenchCompressText(text: String, quality: I64) -> List[U8] {
+	match CompressWithOptions(text.Bytes(), CompressOptions{ quality: quality; lgwin: 22 }) {
+		.Ok(c) => c
+		.Err(e) => {
+			panic ("bench setup compress failed: " + e.ToString())
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+@Bench
+fun BenchDecompress64KBText(b: ^testing.Bench) {
+	let comps: List[List[U8]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let text = BenchTextSample(i, 65536)
+		comps.Push(BenchCompressText(text, 4))
+		i += 1
+	}
+	b.SetBytes(65536)
+	let counter: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % comps.Len()
+		match Decompress(comps[idx].AsSlice()) {
+			.Ok(out) => {
+				sink.Set(0, sink[0] + out.Len() as I64)
+				b.Keep(out.Len())
+			}
+			.Err(e) => panic ("bench decompress text failed: " + e.ToString())
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchDecompress64KBJson(b: ^testing.Bench) {
+	let comps: List[List[U8]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let text = BenchJsonSample(i, 65536)
+		comps.Push(BenchCompressText(text, 4))
+		i += 1
+	}
+	b.SetBytes(65536)
+	let counter: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % comps.Len()
+		match Decompress(comps[idx].AsSlice()) {
+			.Ok(out) => {
+				sink.Set(0, sink[0] + out.Len() as I64)
+				b.Keep(out.Len())
+			}
+			.Err(e) => panic ("bench decompress json failed: " + e.ToString())
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchCompress64KBQ1(b: ^testing.Bench) {
+	let samples: List[String] = []
+	var i: I64 = 0
+	for i < 4 {
+		samples.Push(BenchTextSample(i + 1, 65536))
+		i += 1
+	}
+	b.SetBytes(65536)
+	let counter: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % samples.Len()
+		match CompressWithOptions(samples[idx].Bytes(), CompressOptions{ quality: 1; lgwin: 22 }) {
+			.Ok(comp) => {
+				sink.Set(0, sink[0] + comp.Len() as I64)
+				b.Keep(comp.Len())
+			}
+			.Err(e) => panic ("bench compress q1 failed: " + e.ToString())
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchCompress64KBQ4(b: ^testing.Bench) {
+	let samples: List[String] = []
+	var i: I64 = 0
+	for i < 4 {
+		samples.Push(BenchTextSample(i + 2, 65536))
+		i += 1
+	}
+	b.SetBytes(65536)
+	let counter: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % samples.Len()
+		match CompressWithOptions(samples[idx].Bytes(), CompressOptions{ quality: 4; lgwin: 22 }) {
+			.Ok(comp) => {
+				sink.Set(0, sink[0] + comp.Len() as I64)
+				b.Keep(comp.Len())
+			}
+			.Err(e) => panic ("bench compress q4 failed: " + e.ToString())
+		}
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+	b.Keep(sink[0])
+}

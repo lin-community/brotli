@@ -1,0 +1,256 @@
+//! RFC 7932 Brotli decompressor: full stream, meta-block, Huffman, LZ77, context modeling, and static dictionary support.
+
+const LUT0: Slice[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 4 as U8, 4 as U8, 0 as U8, 0 as U8, 4 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 8 as U8, 12 as U8, 16 as U8, 12 as U8, 12 as U8, 20 as U8, 12 as U8, 16 as U8, 24 as U8, 28 as U8, 12 as U8, 12 as U8, 32 as U8, 12 as U8, 36 as U8, 12 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 44 as U8, 32 as U8, 32 as U8, 24 as U8, 40 as U8, 28 as U8, 12 as U8, 12 as U8, 48 as U8, 52 as U8, 52 as U8, 52 as U8, 48 as U8, 52 as U8, 52 as U8, 52 as U8, 48 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 48 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 48 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 52 as U8, 24 as U8, 12 as U8, 28 as U8, 12 as U8, 12 as U8, 12 as U8, 56 as U8, 60 as U8, 60 as U8, 60 as U8, 56 as U8, 60 as U8, 60 as U8, 60 as U8, 56 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 56 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 56 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 60 as U8, 24 as U8, 12 as U8, 28 as U8, 12 as U8, 0 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8, 2 as U8, 3 as U8]
+const LUT1: Slice[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8]
+const LUT2: Slice[U8] = [0 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 2 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 6 as U8, 7 as U8]
+
+const INS_BASE: Slice[I64] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+const INS_EXTRA: Slice[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 1 as U8, 2 as U8, 2 as U8, 3 as U8, 3 as U8, 4 as U8, 4 as U8, 5 as U8, 5 as U8, 6 as U8, 7 as U8, 8 as U8, 9 as U8, 10 as U8, 12 as U8, 14 as U8, 24 as U8]
+const COPY_BASE: Slice[I64] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+const COPY_EXTRA: Slice[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 1 as U8, 2 as U8, 2 as U8, 3 as U8, 3 as U8, 4 as U8, 4 as U8, 5 as U8, 5 as U8, 6 as U8, 7 as U8, 8 as U8, 9 as U8, 10 as U8, 24 as U8]
+const BLOCK_COUNT_BASE: Slice[I64] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+const BLOCK_COUNT_EXTRA: Slice[U8] = [2 as U8, 2 as U8, 2 as U8, 2 as U8, 3 as U8, 3 as U8, 3 as U8, 3 as U8, 4 as U8, 4 as U8, 4 as U8, 4 as U8, 5 as U8, 5 as U8, 5 as U8, 5 as U8, 6 as U8, 6 as U8, 7 as U8, 8 as U8, 9 as U8, 10 as U8, 11 as U8, 12 as U8, 13 as U8, 24 as U8]
+const IAC_INS_BASE: Slice[U8] = [0 as U8, 0 as U8, 0 as U8, 0 as U8, 8 as U8, 8 as U8, 0 as U8, 16 as U8, 8 as U8, 16 as U8, 16 as U8]
+const IAC_COPY_BASE: Slice[U8] = [0 as U8, 8 as U8, 0 as U8, 8 as U8, 0 as U8, 8 as U8, 16 as U8, 0 as U8, 16 as U8, 8 as U8, 16 as U8]
+
+/// Counters collected during decoding (used by tests to verify feature coverage).
+struct DecodeStats {
+	pub metaBlocks: I64
+	pub metadataBlocks: I64
+	pub uncompressedBlocks: I64
+	pub dictRefs: I64
+	pub maxBackDistance: I64
+	pub maxTransform: I64
+	pub maxLitTrees: I64
+	pub maxDistTrees: I64
+	pub contextModes: I64
+}
+
+struct BlockCategory {
+	numTypes: I64
+	typeTree: HuffmanTree
+	countTree: HuffmanTree
+	curType: I64
+	prevType: I64
+	count: I64
+}
+
+struct DecodeState {
+	br: BitReader
+	out: List[U8]
+	startLen: I64
+	maxOutput: I64
+	windowSize: I64
+	dists: List[I64]
+	npostfix: I64
+	ndirect: I64
+	distAlphabet: I64
+	metaBlocks: I64
+	metadataBlocks: I64
+	uncompressedBlocks: I64
+	dictRefs: I64
+	maxBackDistance: I64
+	maxTransform: I64
+	maxLitTrees: I64
+	maxDistTrees: I64
+	contextModes: I64
+}
+
+fun DummyTree() -> HuffmanTree {
+	let r: List[I32] = []
+	let s: List[I32] = []
+	HuffmanTree{
+		singleSym: 0
+		rootBits: 0
+		maxLen: 0
+		subBits: 0
+		root: r
+		subs: s
+	}
+}
+
+fun ZeroBytes(n: I64) -> List[U8] {
+	var out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0 as U8)
+		i += 1
+	}
+	out
+}
+
+fun ZeroI64(n: I64) -> List[I64] {
+	var out: List[I64] = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0)
+		i += 1
+	}
+	out
+}
+
+/// Reads the variable-length block-type / tree count (1..256).
+fun ReadCountCode(var br: BitReader) -> I64 ! BrotliError {
+	let first = try TakeBits(var br, 1)
+	if first == 0 { return .Ok(1) }
+	let n = try TakeBits(var br, 3)
+	if n == 0 { return .Ok(2) }
+	let extra = try TakeBits(var br, n)
+	.Ok((1 << n) + 1 + extra)
+}
+
+/// Reads a block count symbol + extra bits (returns 1..16793840).
+fun DecodeBlockCount(var br: BitReader, tree: HuffmanTree) -> I64 ! BrotliError {
+	let code = match DecodeSymbol(var br, tree) {
+		.Some(v) => v
+		.None => return .Err(BrotliError.New(.InvalidStream, "truncated block count symbol"))
+	}
+	if code < 0 || code > 25 {
+		return .Err(BrotliError.New(.InvalidStream, "block count symbol out of range"))
+	}
+	let extra = BLOCK_COUNT_EXTRA[code] as I64
+	let bits = try TakeBits(var br, extra)
+	.Ok(BLOCK_COUNT_BASE[code] + bits)
+}
+
+/// Reads one block category (type tree, count tree, first block count).
+fun ReadBlockCategory(var br: BitReader) -> BlockCategory ! BrotliError {
+	let nbl = try ReadCountCode(var br)
+	if nbl < 1 || nbl > 256 {
+		return .Err(BrotliError.New(.InvalidStream, "block type count out of range"))
+	}
+	if nbl == 1 {
+		return .Ok(BlockCategory{
+			numTypes: 1
+			typeTree: DummyTree()
+			countTree: DummyTree()
+			curType: 0
+			prevType: 1
+			count: 16777216
+		})
+	}
+	let typeTree = try ReadHuffmanTree(var br, nbl + 2)
+	let countTree = try ReadHuffmanTree(var br, 26)
+	let count = try DecodeBlockCount(var br, countTree)
+	.Ok(BlockCategory{
+		numTypes: nbl
+		typeTree: typeTree
+		countTree: countTree
+		curType: 0
+		prevType: 1
+		count: count
+	})
+}
+
+fun SwitchBlock(var cat: BlockCategory, var br: BitReader) -> Unit ! BrotliError {
+	if cat.numTypes <= 1 {
+		cat.count = 16777216
+		return .Ok(.())
+	}
+	let code = match DecodeSymbol(var br, cat.typeTree) {
+		.Some(v) => v
+		.None => return .Err(BrotliError.New(.InvalidStream, "truncated block type symbol"))
+	}
+	var newType: I64 = 0
+	if code == 0 {
+		newType = cat.prevType
+	} else if code == 1 {
+		newType = (cat.curType + 1) % cat.numTypes
+	} else {
+		newType = code - 2
+	}
+	if newType < 0 || newType >= cat.numTypes {
+		return .Err(BrotliError.New(.InvalidStream, "block type out of range"))
+	}
+	cat.prevType = cat.curType
+	cat.curType = newType
+	cat.count = try DecodeBlockCount(var br, cat.countTree)
+	.Ok(.())
+}
+
+fun LiteralContextId(mode: I64, p1: I64, p2: I64) -> I64 {
+	if mode == 0 {
+		p1 & 0x3f
+	} else if mode == 1 {
+		p1 >> 2
+	} else if mode == 2 {
+		LUT0[p1] as I64 | LUT1[p2] as I64
+	} else {
+		LUT2[p1] as I64 << 3 | LUT2[p2] as I64
+	}
+}
+
+fun InverseMoveToFront(var values: List[U8]) {
+	var mtf: List[I64] = List[I64].WithCapacity(256)
+	var i: I64 = 0
+	for i < 256 {
+		mtf.Push(i)
+		i += 1
+	}
+	i = 0
+	for i < values.Len() {
+		let index = values[i] as I64
+		let value = mtf[index]
+		values.Set(i, value as U8)
+		var j = index
+		for j > 0 {
+			mtf.Set(j, mtf[j - 1])
+			j -= 1
+		}
+		mtf.Set(0, value)
+		i += 1
+	}
+}
+
+fun ReadContextMap(var br: BitReader, size: I64, ntrees: I64) -> List[U8] ! BrotliError {
+	var rlemax: I64 = 0
+	let flag = try TakeBits(var br, 1)
+	if flag != 0 {
+		rlemax = try TakeBits(var br, 4) + 1
+	}
+	let alphabet = ntrees + rlemax
+	let tree = try ReadHuffmanTree(var br, alphabet)
+	var map: List[U8] = List[U8].WithCapacity(size)
+	var produced: I64 = 0
+	for produced < size {
+		let sym = match DecodeSymbol(var br, tree) {
+			.Some(v) => v
+			.None => return .Err(BrotliError.New(.InvalidStream, "truncated context map symbol"))
+		}
+		if sym == 0 {
+			map.Push(0 as U8)
+			produced += 1
+		} else if sym <= rlemax {
+			let extra = try TakeBits(var br, sym)
+			let reps = (1 << sym) + extra
+			if produced + reps > size {
+				return .Err(BrotliError.New(.InvalidStream, "context map run length overflow"))
+			}
+			var j: I64 = 0
+			for j < reps {
+				map.Push(0 as U8)
+				j += 1
+			}
+			produced += reps
+		} else {
+			let value = sym - rlemax
+			if value < 1 || value >= ntrees {
+				return .Err(BrotliError.New(.InvalidStream, "context map value out of range"))
+			}
+			map.Push(value as U8)
+			produced += 1
+		}
+	}
+	let imtf = try TakeBits(var br, 1)
+	if imtf != 0 {
+		InverseMoveToFront(var map)
+	}
+	var i: I64 = 0
+	for i < map.Len() {
+		if map[i] as I64 >= ntrees {
+			return .Err(BrotliError.New(.InvalidStream, "context map tree index out of range"))
+		}
+		i += 1
+	}
+	.Ok(map)
+}

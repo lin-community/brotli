@@ -1,0 +1,134 @@
+//! LSB-first bit reader for RFC 7932 streams (`@NoGC`, bounds-checked).
+
+struct BitReader {
+	data: Slice[U8]
+	bytePos: I64
+	bitBuf: U64
+	bitCount: I64
+}
+
+def BitReader {
+	@NoGC
+	fun New(data: Slice[U8]) -> BitReader {
+		BitReader{
+			data: data
+			bytePos: 0
+			bitBuf: 0 as U64
+			bitCount: 0
+		}
+	}
+
+	/// Refills the 64-bit accumulator from the input byte slice.
+	@NoGC
+	@Inline
+	fun Fill(var self) {
+		let n = self.data.Len()
+		for self.bitCount <= 56 && self.bytePos < n {
+			let b = self.data[self.bytePos] as U64
+			self.bitBuf = self.bitBuf | b << self.bitCount as U64
+			self.bytePos += 1
+			self.bitCount += 8
+		}
+	}
+
+	/// Number of buffered unread bits (call after `Fill` when exact availability matters).
+	@NoGC
+	@Inline
+	fun Available(self) -> I64 {
+		self.bitCount
+	}
+
+	/// Reads `n` (0..32) bits as a little-endian integer value; `.None` on end of input.
+	@NoGC
+	@Inline
+	fun ReadBits(var self, n: I64) -> ?I64 {
+		if n < 0 || n > 32 { return .None }
+		if n == 0 { return .Some(0) }
+		self.Fill()
+		if self.bitCount < n { return .None }
+		let mask = (1 as U64 << n as U64) - 1 as U64
+		let val = (self.bitBuf & mask) as I64
+		self.bitBuf = self.bitBuf >> n as U64
+		self.bitCount -= n
+		.Some(val)
+	}
+
+	/// Peeks the low `n` (1..32) bits without consuming them; missing high bits are zero.
+	@NoGC
+	@Inline
+	fun PeekBits(var self, n: I64) -> ?I64 {
+		if n <= 0 || n > 32 { return .None }
+		self.Fill()
+		if self.bitCount <= 0 { return .None }
+		let mask = (1 as U64 << n as U64) - 1 as U64
+		.Some((self.bitBuf & mask) as I64)
+	}
+
+	/// Consumes `n` buffered bits; returns `false` when fewer than `n` bits remain.
+	@NoGC
+	@Inline
+	fun DropBits(var self, n: I64) -> Bool {
+		if n < 0 { return false }
+		if n == 0 { return true }
+		if self.bitCount < n { return false }
+		self.bitBuf = self.bitBuf >> n as U64
+		self.bitCount -= n
+		true
+	}
+
+	/// Discards bits up to the next byte boundary, requiring the skipped bits to be zero.
+	@NoGC
+	fun AlignToByte(var self) -> Bool {
+		let rem = self.bitCount % 8
+		if rem > 0 {
+			let mask = (1 as U64 << rem as U64) - 1 as U64
+			if self.bitBuf & mask != 0 as U64 { return false }
+			self.bitBuf = self.bitBuf >> rem as U64
+			self.bitCount -= rem
+		}
+		let bufferedBytes = self.bitCount / 8
+		self.bytePos -= bufferedBytes
+		self.bitBuf = 0 as U64
+		self.bitCount = 0
+		true
+	}
+
+	/// Current raw byte position (valid when aligned).
+	@NoGC
+	fun Pos(self) -> I64 {
+		self.bytePos
+	}
+
+	/// Advances `n` raw bytes; requires an aligned reader and enough input.
+	@NoGC
+	fun SkipBytes(var self, n: I64) -> Bool {
+		if self.bitCount != 0 || n < 0 { return false }
+		if self.bytePos + n > self.data.Len() { return false }
+		self.bytePos += n
+		true
+	}
+
+	/// Copies `n` raw bytes from the aligned input into `dst`; caller checked bounds/budget.
+	fun CopyRawBytes(var self, n: I64, out: List[U8]) -> Bool {
+		if self.bitCount != 0 || n < 0 { return false }
+		let end = self.bytePos + n
+		if end > self.data.Len() { return false }
+		let chunk = self.data[self.bytePos..end]
+		out.AppendSlice(chunk)
+		self.bytePos = end
+		true
+	}
+
+	/// Verifies that the stream ends here: only zero fill bits remain in the last byte.
+	fun FinishStream(var self) -> Bool {
+		let rem = self.bitCount % 8
+		if rem > 0 {
+			let mask = (1 as U64 << rem as U64) - 1 as U64
+			if self.bitBuf & mask != 0 as U64 { return false }
+			self.bitBuf = self.bitBuf >> rem as U64
+			self.bitCount -= rem
+		}
+		if self.bitCount != 0 { return false }
+		self.bytePos == self.data.Len()
+	}
+}
