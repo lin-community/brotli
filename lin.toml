@@ -1,7 +1,7 @@
 [package]
 name = "brotli"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin zero-dependency RFC 7932 Brotli decompressor and LZ77/Huffman compressor."
 description_zh = "纯 Lin 零依赖 RFC 7932 Brotli 解压器与 LZ77/Huffman 压缩器。"
