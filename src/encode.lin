@@ -1,5 +1,8 @@
 //! RFC 7932 Brotli compressor: quality 0 uncompressed meta-blocks and quality 1..6 LZ77 + dynamic Huffman.
 
+import core.bits as bits
+import core.simd as simd
+
 const ENC_CHUNK_MAX: I64 = 1_048_576
 const ENC_HASH_BITS: I64 = 14
 const ENC_HASH_SIZE: I64 = 1 << 14
@@ -65,26 +68,63 @@ fun Hash4At(data: Slice[U8], pos: I64) -> I64 {
 }
 
 @NoGC
+@Inline
+// SAFETY: Caller must guarantee `data` is pinned for the call duration, `0 <= cand`, `0 <= pos`,
+// `0 <= maxLen`, and both `[cand, cand + maxLen)` and `[pos, pos + maxLen)` lie within the buffer.
+unsafe fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
+	var matchLen: I64 = 0
+	// SAFETY: `cand >= 0`, `pos >= 0`, and `matchLen + 16 <= maxLen` ensure both 16-byte
+	// SIMD loads and every scalar tail byte read remain within the pinned buffer.
+	unsafe {
+		for matchLen + 16 <= maxLen {
+			let va = simd.U8x16.Load(data + cand + matchLen)
+			let vb = simd.U8x16.Load(data + pos + matchLen)
+			let eq = va.EqMask(vb)
+			if eq != 0xFFFFu32 { return matchLen + bits.TrailingZeros32(~eq) }
+			matchLen += 16
+		}
+		for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+			matchLen += 1
+		}
+	}
+	matchLen
+}
+
+@NoGC
 fun SearchMatch(data: Slice[U8], base: I64, p: I64, chunkLen: I64, windowSize: I64, maxChain: I64, prev: List[I64], headVal: I64) -> MatchResult {
 	var bestLen: I64 = 0
 	var bestDist: I64 = 0
 	let maxLen = chunkLen - p
+	let dataLen = data.Len()
+	if maxLen <= 0 || base < 0 || p < 0 || base + chunkLen > dataLen {
+		return MatchResult{ len: 0; dist: 0 }
+	}
 	var cur = headVal
 	var steps: I64 = 0
-	for {
-		if cur < 0 || steps >= maxChain { break }
-		if p - cur > windowSize { break }
-		var l: I64 = 0
-		for l < maxLen && data[base + cur + l] == data[base + p + l] {
-			l += 1
+	fixed (data) {
+		// SAFETY: `data` is pinned by `fixed (data)` and `dataLen > 0` (since `maxLen > 0` and `base + chunkLen <= dataLen`).
+		let dataPtr = unsafe data.AsPtr()
+		for {
+			if cur < 0 || steps >= maxChain { break }
+			if p - cur > windowSize { break }
+			let cand = base + cur
+			let pos = base + p
+			let l = if cur >= 0 && cand >= 0 && pos >= 0 && cand + maxLen <= dataLen && pos + maxLen <= dataLen {
+				// SAFETY: Guards above ensure `0 <= cand`, `0 <= pos`, `cand + maxLen <= dataLen`, and `pos + maxLen <= dataLen`.
+				unsafe {
+					MatchLengthSimd(dataPtr, cand, pos, maxLen)
+				}
+			} else {
+				0
+			}
+			if l > bestLen {
+				bestLen = l
+				bestDist = p - cur
+				if l == maxLen { break }
+			}
+			cur = prev[cur]
+			steps += 1
 		}
-		if l > bestLen {
-			bestLen = l
-			bestDist = p - cur
-			if l == maxLen { break }
-		}
-		cur = prev[cur]
-		steps += 1
 	}
 	MatchResult{ len: bestLen; dist: bestDist }
 }

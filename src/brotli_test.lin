@@ -333,3 +333,52 @@ fun TestMalformedBasicsAndEmptyInput(t: ^testing.Test) {
 	ExpectDecompressErr(t, Decompress(json.AsSlice()[0..40]), .InvalidStream, "truncated middle")
 	ExpectDecompressErr(t, Decompress(json.AsSlice()[0..json.Len() - 1]), .InvalidStream, "truncated last byte")
 }
+
+@Test
+fun TestMatchLengthSimdBoundaries(t: ^testing.Test) {
+	let targetLens: List[I64] = [0, 1, 2, 3, 15, 16, 17, 18, 31, 32, 33, 64, 127, 128, 129, 257, 258, 512]
+	for want in targetLens {
+		let maxLen = if want < 258 { 258 } else { want }
+		let buf: List[U8] = []
+		var i: I64 = 0
+		for i < 540 {
+			buf.Push((i * 31 + 7 & 0xFF) as U8)
+			i += 1
+		}
+		let cand: I64 = 0
+		let pos: I64 = 540
+		i = 0
+		for i < maxLen {
+			if i < want {
+				buf.Push(buf[cand + i])
+			} else {
+				buf.Push((buf[cand + i] as I64 ^ 0x55) as U8)
+			}
+			i += 1
+		}
+		var got: I64 = 0
+		fixed (buf) {
+			// SAFETY: `buf` is pinned and `pos + maxLen <= buf.Len()`.
+			let p = unsafe buf.AsPtr()
+			// SAFETY: `cand >= 0`, `pos >= 0`, `cand + maxLen <= buf.Len()`, and `pos + maxLen <= buf.Len()`.
+			got = unsafe { MatchLengthSimd(p, cand, pos, maxLen) }
+		}
+		t.Equal(got, want)
+	}
+
+	// Overlapping match (cand + matchLen >= pos)
+	let ov: List[U8] = []
+	var j: I64 = 0
+	for j < 100 {
+		ov.Push((b'A' as I64 + j % 3) as U8)
+		j += 1
+	}
+	var gotOv: I64 = 0
+	fixed (ov) {
+		// SAFETY: `ov` is pinned with length 100.
+		let p = unsafe ov.AsPtr()
+		// SAFETY: `cand=0, pos=3, maxLen=97` stays within `ov[0..100]`.
+		gotOv = unsafe { MatchLengthSimd(p, 0, 3, 97) }
+	}
+	t.Equal(gotOv, 97)
+}
